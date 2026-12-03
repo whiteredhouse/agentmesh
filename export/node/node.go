@@ -71,6 +71,7 @@ var SetupLogging = logging.Setup
 var (
 	NewAgentMeshNode         = inode.NewAgentMeshNode
 	NewStore                 = inode.NewStore
+	HasIdentity              = inode.HasIdentity
 	LoadNodeConfig           = inode.LoadNodeConfig
 	GetOrGenerateKey         = inode.GetOrGenerateKey
 	ResolveTokenSource       = inode.ResolveTokenSource
@@ -84,6 +85,9 @@ var (
 	ErrControlPlaneNotFound = cpclient.ErrNotFound
 	// ErrFatalAuth marks a router's refusal of the node's credential.
 	ErrFatalAuth = inode.ErrFatalAuth
+	// ErrStoreLocked marks a store another process holds, as a running
+	// node does.
+	ErrStoreLocked = inode.ErrStoreLocked
 	// MintBootstrapBiscuitToken signs a node credential, as a control plane
 	// does on enrollment; tests use it to stand in for a mesh.
 	MintBootstrapBiscuitToken = identity.MintBootstrapBiscuitToken
