@@ -89,6 +89,7 @@ const (
 	labelGateCacheSize = 1024
 	// labelGateTTL bounds how long a positive verification verdict is
 	// reused before the provider's biscuit is fetched and checked again.
+	// A mesh policy change forgets every verdict at once (applyMeshPolicy).
 	labelGateTTL = 5 * time.Minute
 	// labelGateDialTimeout bounds the biscuit-fetch handshake.
 	labelGateDialTimeout = 10 * time.Second
@@ -266,17 +267,68 @@ func (n *AgentMeshNode) VerifyProvider(ctx context.Context, peerID peer.ID, requ
 	if until, ok := n.peerLabelGate.Get(key); ok && time.Now().Before(until) {
 		return nil
 	}
+	// The verdict is cached only under the policy it was reached with.
+	gen := n.peerLabelGateGen.Load()
 
 	providerBiscuit, err := n.fetchPeerBiscuit(ctx, peerID)
 	if err != nil {
 		return fmt.Errorf("provider %s labels unverifiable: %w: %w", peerID, ErrProviderUnreachable, err)
 	}
-	if err := n.checkProvider(providerBiscuit, peerID, required, service); err != nil {
-		return err
-	}
+	return n.decideProvider(key, gen, providerBiscuit, peerID, required, service)
+}
 
+// providerPolicyAttempts bounds how often a provider check starts over
+// because the mesh policy changed while it ran.
+const providerPolicyAttempts = 3
+
+// decideProvider is VerifyProvider's verdict on the provider's fetched
+// credential, reached under the mesh policy of generation gen (read before
+// the fetch). A verdict stands only under the policy it was reached with:
+// if the policy changed meanwhile, the same credential is checked again
+// under the new rules, so no request is sent, or verdict cached, on a
+// grant the current policy no longer gives, and no request is refused on
+// one it no longer withholds.
+func (n *AgentMeshNode) decideProvider(key string, gen uint64, providerBiscuit []byte, peerID peer.ID, required map[string]string, service string) error {
+	for attempt := 1; ; attempt++ {
+		err := n.checkProvider(providerBiscuit, peerID, required, service)
+		if n.providerChecked != nil {
+			n.providerChecked()
+		}
+		if err == nil && n.rememberProvider(key, gen) {
+			return nil
+		}
+		if err != nil && n.policyUnchanged(gen) {
+			return err
+		}
+		if attempt == providerPolicyAttempts {
+			return fmt.Errorf("provider %s: %w: the mesh policy changed during each of %d checks", peerID, ErrProviderUnreachable, attempt)
+		}
+		// Rules are installed before the generation moves, so the next
+		// check reads rules at least as new as this generation.
+		gen = n.peerLabelGateGen.Load()
+	}
+}
+
+// policyUnchanged reports whether the mesh policy is still the one of
+// generation gen, so a refusal reached under it stands.
+func (n *AgentMeshNode) policyUnchanged(gen uint64) bool {
+	n.MeshPolicyMu.RLock()
+	defer n.MeshPolicyMu.RUnlock()
+	return n.peerLabelGateGen.Load() == gen
+}
+
+// rememberProvider caches a positive provider verdict reached under the
+// mesh policy generation gen and reports true, unless the policy changed
+// since: then it reports false, and a check that read the previous rules
+// neither outlives them nor stands.
+func (n *AgentMeshNode) rememberProvider(key string, gen uint64) bool {
+	n.MeshPolicyMu.RLock()
+	defer n.MeshPolicyMu.RUnlock()
+	if n.peerLabelGateGen.Load() != gen {
+		return false
+	}
 	n.peerLabelGate.Add(key, time.Now().Add(labelGateTTL))
-	return nil
+	return true
 }
 
 // checkPeerLabels is checkProvider for no named service.
