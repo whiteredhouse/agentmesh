@@ -263,6 +263,10 @@ type AgentMeshNode struct {
 	delegatedBiscuitCache *lru.Cache[string, *api.TokenExchangeResponse]
 	stsTokenCache         *lru.Cache[string, *api.STSTokenResponse]
 	peerLabelGate         *lru.Cache[string, time.Time]
+	// peerLabelGateGen counts mesh policy changes. A provider verdict is
+	// cached only if no change landed while it was reached, so a verdict
+	// under the previous rules never outlives them (applyMeshPolicy).
+	peerLabelGateGen atomic.Uint64
 	// peerBiscuitInFlight is the credential fetch running to each peer, so
 	// that concurrent first calls to one provider share one handshake
 	// (fetchPeerBiscuit); nil until the first fetch, the map is created
@@ -2960,11 +2964,7 @@ func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 		return fmt.Errorf("mesh policy carries an unparseable rule: %w", err)
 	}
 
-	n.MeshPolicyMu.Lock()
-	changed := n.meshPolicyTexts != nil && !slices.Equal(n.meshPolicyTexts, policyResp.DatalogRules)
-	n.MeshPolicyRules = rules
-	n.meshPolicyTexts = policyResp.DatalogRules
-	n.MeshPolicyMu.Unlock()
+	changed := n.applyMeshPolicy(rules, policyResp.DatalogRules)
 
 	logger.Infof("Successfully synchronized mesh policy (%d rules)", len(rules))
 	if changed && n.reprovideTrigger != nil {
@@ -2974,6 +2974,30 @@ func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 		n.triggerReprovide()
 	}
 	return nil
+}
+
+// applyMeshPolicy installs the mesh policy rules and reports whether they
+// replaced different ones (not the first rules this node had). Whenever the
+// rules differ from those before, including the first, it forgets every
+// cached provider verdict: the rules decide what a provider may serve, so
+// a provider approved under the previous rules is checked again before
+// this node sends it anything.
+func (n *AgentMeshNode) applyMeshPolicy(rules []biscuit.Rule, texts []string) bool {
+	n.MeshPolicyMu.Lock()
+	differ := !slices.Equal(n.meshPolicyTexts, texts) || (n.meshPolicyTexts == nil) != (texts == nil)
+	changed := n.meshPolicyTexts != nil && differ
+	n.MeshPolicyRules = rules
+	n.meshPolicyTexts = texts
+	if differ {
+		// After the rules, so a check that saw the new generation also
+		// sees the new rules.
+		n.peerLabelGateGen.Add(1)
+		if n.peerLabelGate != nil {
+			n.peerLabelGate.Purge()
+		}
+	}
+	n.MeshPolicyMu.Unlock()
+	return changed
 }
 
 // reportNodeCatalog self-reports this node's local service list to the

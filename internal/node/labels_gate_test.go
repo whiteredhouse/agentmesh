@@ -609,3 +609,51 @@ func TestFetchPeerBiscuitWaiterLeavesOnItsOwnContext(t *testing.T) {
 		t.Errorf("follower: %v", err)
 	}
 }
+
+// A provider approved under one mesh policy is checked again under the
+// next: the policy decides what a provider may serve, so a verdict cached
+// before a change would let this node send to a provider the new policy
+// no longer lets serve the service, for as long as the verdict lived.
+func TestPolicyChangeForgetsProviderVerdicts(t *testing.T) {
+	node := &AgentMeshNode{BiscuitTimeout: 500 * time.Millisecond, nodeConfig: &NodeConfigComplete{}}
+	cache, err := lru.New[string, time.Time](8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.peerLabelGate = cache
+	texts := []string{`granted_publish_exact("mcp", "review") <- role("serve-review")`}
+	rules, err := api.ParseDatalogRules(texts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.applyMeshPolicy(rules, texts) {
+		t.Fatal("the first policy is no change")
+	}
+
+	gen := node.peerLabelGateGen.Load()
+	node.rememberProvider("approved", gen)
+	if node.applyMeshPolicy(rules, texts) {
+		t.Fatal("the same policy again is no change")
+	}
+	if _, ok := cache.Get("approved"); !ok {
+		t.Fatal("an unchanged policy forgot a verdict")
+	}
+
+	// A check that read the old rules finishes after the change: its
+	// verdict is not kept.
+	stale := node.peerLabelGateGen.Load()
+	if !node.applyMeshPolicy(nil, []string{}) {
+		t.Fatal("a different policy is a change")
+	}
+	if _, ok := cache.Get("approved"); ok {
+		t.Fatal("a verdict reached under the previous policy outlived it")
+	}
+	node.rememberProvider("late", stale)
+	if _, ok := cache.Get("late"); ok {
+		t.Fatal("a check under the previous policy was cached after the change")
+	}
+	node.rememberProvider("fresh", node.peerLabelGateGen.Load())
+	if _, ok := cache.Get("fresh"); !ok {
+		t.Fatal("a check under the current policy was not cached")
+	}
+}

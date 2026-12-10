@@ -89,6 +89,7 @@ const (
 	labelGateCacheSize = 1024
 	// labelGateTTL bounds how long a positive verification verdict is
 	// reused before the provider's biscuit is fetched and checked again.
+	// A mesh policy change forgets every verdict at once (applyMeshPolicy).
 	labelGateTTL = 5 * time.Minute
 	// labelGateDialTimeout bounds the biscuit-fetch handshake.
 	labelGateDialTimeout = 10 * time.Second
@@ -266,6 +267,8 @@ func (n *AgentMeshNode) VerifyProvider(ctx context.Context, peerID peer.ID, requ
 	if until, ok := n.peerLabelGate.Get(key); ok && time.Now().Before(until) {
 		return nil
 	}
+	// The verdict is cached only under the policy it was reached with.
+	gen := n.peerLabelGateGen.Load()
 
 	providerBiscuit, err := n.fetchPeerBiscuit(ctx, peerID)
 	if err != nil {
@@ -275,8 +278,19 @@ func (n *AgentMeshNode) VerifyProvider(ctx context.Context, peerID peer.ID, requ
 		return err
 	}
 
-	n.peerLabelGate.Add(key, time.Now().Add(labelGateTTL))
+	n.rememberProvider(key, gen)
 	return nil
+}
+
+// rememberProvider caches a positive provider verdict reached under the
+// mesh policy generation gen, unless the policy changed since: a check
+// that read the previous rules must not outlive them.
+func (n *AgentMeshNode) rememberProvider(key string, gen uint64) {
+	n.MeshPolicyMu.RLock()
+	defer n.MeshPolicyMu.RUnlock()
+	if n.peerLabelGateGen.Load() == gen {
+		n.peerLabelGate.Add(key, time.Now().Add(labelGateTTL))
+	}
 }
 
 // checkPeerLabels is checkProvider for no named service.
