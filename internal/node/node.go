@@ -246,6 +246,13 @@ type AgentMeshNode struct {
 	delegatedBiscuitCache *lru.Cache[string, *api.TokenExchangeResponse]
 	stsTokenCache         *lru.Cache[string, *api.STSTokenResponse]
 	peerLabelGate         *lru.Cache[string, time.Time]
+	// peerLabelGateGen counts mesh policy changes. A provider verdict is
+	// cached only if no change landed while it was reached, so a verdict
+	// under the previous rules never outlives them (applyMeshPolicyLocked).
+	peerLabelGateGen atomic.Uint64
+	// providerChecked, when set (tests only), runs after each provider check
+	// under one policy and before its verdict stands (decideProvider).
+	providerChecked func()
 	// peerBiscuitInFlight is the credential fetch running to each peer, so
 	// that concurrent first calls to one provider share one handshake
 	// (fetchPeerBiscuit); nil until the first fetch, the map is created
@@ -3188,6 +3195,28 @@ func hasCircuit(addr multiaddr.Multiaddr) bool {
 	return false
 }
 
+// applyMeshPolicyLocked installs the mesh policy rules and reports whether
+// they replaced different ones (not the first rules this node had).
+// Whenever the rules differ from those before, including the first, it
+// forgets every cached provider verdict: the rules decide what a provider
+// may serve, so a provider approved under the previous rules is checked
+// again before this node sends it anything. n.MeshPolicyMu must be held.
+func (n *AgentMeshNode) applyMeshPolicyLocked(rules []biscuit.Rule, texts []string) bool {
+	differ := !slices.Equal(n.meshPolicyTexts, texts) || (n.meshPolicyTexts == nil) != (texts == nil)
+	changed := n.meshPolicyTexts != nil && differ
+	n.MeshPolicyRules = rules
+	n.meshPolicyTexts = texts
+	if differ {
+		// After the rules, so a check that saw the new generation also
+		// sees the new rules.
+		n.peerLabelGateGen.Add(1)
+		if n.peerLabelGate != nil {
+			n.peerLabelGate.Purge()
+		}
+	}
+	return changed
+}
+
 func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 	controlPlaneURL, err := n.Store.LoadControlPlaneURL()
 	if err != nil || controlPlaneURL == "" {
@@ -3218,10 +3247,8 @@ func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 	}
 
 	n.MeshPolicyMu.Lock()
-	changed := n.meshPolicyTexts != nil && !slices.Equal(n.meshPolicyTexts, policyResp.DatalogRules)
+	changed := n.applyMeshPolicyLocked(rules, policyResp.DatalogRules)
 	gpChanged := !proto.Equal(n.gatewayPolicy, gpClone)
-	n.MeshPolicyRules = rules
-	n.meshPolicyTexts = policyResp.DatalogRules
 	n.gatewayPolicy = gpClone
 	gpCallback := n.onGatewayPolicyChange
 	n.MeshPolicyMu.Unlock()
