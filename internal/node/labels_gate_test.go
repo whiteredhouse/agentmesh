@@ -631,7 +631,9 @@ func TestPolicyChangeForgetsProviderVerdicts(t *testing.T) {
 	}
 
 	gen := node.peerLabelGateGen.Load()
-	node.rememberProvider("approved", gen)
+	if !node.rememberProvider("approved", gen) {
+		t.Fatal("a check under the current policy was refused")
+	}
 	if node.applyMeshPolicy(rules, texts) {
 		t.Fatal("the same policy again is no change")
 	}
@@ -648,12 +650,77 @@ func TestPolicyChangeForgetsProviderVerdicts(t *testing.T) {
 	if _, ok := cache.Get("approved"); ok {
 		t.Fatal("a verdict reached under the previous policy outlived it")
 	}
-	node.rememberProvider("late", stale)
+	if node.rememberProvider("late", stale) {
+		t.Fatal("a check under the previous policy stood after the change")
+	}
 	if _, ok := cache.Get("late"); ok {
 		t.Fatal("a check under the previous policy was cached after the change")
 	}
-	node.rememberProvider("fresh", node.peerLabelGateGen.Load())
+	if !node.rememberProvider("fresh", node.peerLabelGateGen.Load()) {
+		t.Fatal("a check under the current policy was refused")
+	}
 	if _, ok := cache.Get("fresh"); !ok {
 		t.Fatal("a check under the current policy was not cached")
+	}
+}
+
+// A provider check that read the rules before a policy change does not
+// stand: the verdict on the fetched credential is reached again under the
+// new rules, which here no longer let the provider serve the service, so
+// the request is refused and nothing is cached.
+func TestProviderCheckDuringAPolicyChangeIsDecidedAgain(t *testing.T) {
+	cpPub, cpPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerPeer := peer.ID("provider-peer-id")
+	provider, err := identity.MintBootstrapBiscuitToken(cpPriv, providerPeer, api.RoleNode, time.Now().Add(time.Hour), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := lru.New[string, time.Time](8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &AgentMeshNode{
+		trustedKeys:    []TrustedKey{{Key: cpPub, ReceivedAt: time.Now()}},
+		BiscuitTimeout: 500 * time.Millisecond,
+		nodeConfig:     &NodeConfigComplete{},
+		peerLabelGate:  cache,
+	}
+	policy := func(publish ...string) {
+		t.Helper()
+		rules, _ := api.BuildPolicyRules([]*api.PolicyRole{{Name: api.RoleNode, AllowedPublish: publish}}, nil)
+		texts := api.PolicyRuleTexts(rules)
+		parsed, err := api.ParseDatalogRules(texts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		node.applyMeshPolicy(parsed, texts)
+	}
+	policy("mcp://calc")
+	if err := node.decideProvider("calc", node.peerLabelGateGen.Load(), provider, providerPeer, nil, "mcp://calc"); err != nil {
+		t.Fatalf("under a policy that grants mcp://calc: %v", err)
+	}
+
+	// The check began (read its generation) before the policy that no
+	// longer grants mcp://calc landed.
+	began := node.peerLabelGateGen.Load()
+	policy()
+	if err := node.decideProvider("calc-late", began, provider, providerPeer, nil, "mcp://calc"); !errors.Is(err, ErrProviderNotGranted) {
+		t.Fatalf("a check begun before the change = %v, want ErrProviderNotGranted", err)
+	}
+	if _, ok := cache.Get("calc-late"); ok {
+		t.Fatal("the verdict was cached")
+	}
+	// Begun before a change that still grants it: decided again, and stands.
+	policy("mcp://*")
+	began = node.peerLabelGateGen.Load()
+	policy("mcp://calc")
+	if err := node.decideProvider("calc-again", began, provider, providerPeer, nil, "mcp://calc"); err != nil {
+		t.Fatalf("a check begun before a change that still grants it = %v", err)
+	}
+	if _, ok := cache.Get("calc-again"); !ok {
+		t.Fatal("the verdict under the current policy was not cached")
 	}
 }
