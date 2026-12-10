@@ -267,6 +267,9 @@ type AgentMeshNode struct {
 	// cached only if no change landed while it was reached, so a verdict
 	// under the previous rules never outlives them (applyMeshPolicy).
 	peerLabelGateGen atomic.Uint64
+	// providerChecked, when set (tests only), runs after each provider check
+	// under one policy and before its verdict stands (decideProvider).
+	providerChecked func()
 	// peerBiscuitInFlight is the credential fetch running to each peer, so
 	// that concurrent first calls to one provider share one handshake
 	// (fetchPeerBiscuit); nil until the first fetch, the map is created

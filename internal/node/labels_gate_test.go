@@ -664,29 +664,30 @@ func TestPolicyChangeForgetsProviderVerdicts(t *testing.T) {
 	}
 }
 
-// A provider check that read the rules before a policy change does not
-// stand: the verdict on the fetched credential is reached again under the
-// new rules, which here no longer let the provider serve the service, so
-// the request is refused and nothing is cached.
+// A provider check is decided under the policy in force when it ends: a
+// policy change that lands after the previous rules reached a verdict, and
+// before VerifyProvider returns, decides the check again. A grant the new
+// rules withdraw is refused, and a refusal they lift is let through.
 func TestProviderCheckDuringAPolicyChangeIsDecidedAgain(t *testing.T) {
-	cpPub, cpPriv, err := ed25519.GenerateKey(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	provider, cleanupProvider := startBareNode(t, ctx)
+	defer cleanupProvider()
+	caller, cleanupCaller := startBareNode(t, ctx)
+	defer cleanupCaller()
+	_, rootPriv := enrollUnderRoot(t, provider, caller)
+	// The provider's credential states no grants of its own: what it may
+	// serve is the caller's mesh policy alone.
+	identityOnly, err := identity.MintBootstrapBiscuitToken(rootPriv, provider.Host.ID(), api.RoleNode, time.Now().Add(time.Hour), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	providerPeer := peer.ID("provider-peer-id")
-	provider, err := identity.MintBootstrapBiscuitToken(cpPriv, providerPeer, api.RoleNode, time.Now().Add(time.Hour), nil, nil)
-	if err != nil {
+	if err := provider.Store.SaveIdentity(identityOnly); err != nil {
 		t.Fatal(err)
 	}
-	cache, err := lru.New[string, time.Time](8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	node := &AgentMeshNode{
-		trustedKeys:    []TrustedKey{{Key: cpPub, ReceivedAt: time.Now()}},
-		BiscuitTimeout: 500 * time.Millisecond,
-		nodeConfig:     &NodeConfigComplete{},
-		peerLabelGate:  cache,
+	provider.cachedIdentity.Store(identityOnly)
+	if err := caller.Host.Connect(ctx, peer.AddrInfo{ID: provider.Host.ID(), Addrs: provider.Host.Addrs()}); err != nil {
+		t.Fatalf("Connect: %v", err)
 	}
 	policy := func(publish ...string) {
 		t.Helper()
@@ -696,31 +697,54 @@ func TestProviderCheckDuringAPolicyChangeIsDecidedAgain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		node.applyMeshPolicy(parsed, texts)
+		caller.applyMeshPolicy(parsed, texts)
 	}
-	policy("mcp://calc")
-	if err := node.decideProvider("calc", node.peerLabelGateGen.Load(), provider, providerPeer, nil, "mcp://calc"); err != nil {
-		t.Fatalf("under a policy that grants mcp://calc: %v", err)
+	// changeAfterFirstVerdict lands the given policy once the check under
+	// the policy it began with has reached its verdict, and counts the
+	// checks.
+	var checks int
+	changeAfterFirstVerdict := func(publish ...string) {
+		checks = 0
+		caller.providerChecked = func() {
+			checks++
+			if checks == 1 {
+				policy(publish...)
+			}
+		}
+	}
+	verify := func(service string) error {
+		return caller.VerifyProvider(ctx, provider.Host.ID(), nil, service)
 	}
 
-	// The check began (read its generation) before the policy that no
-	// longer grants mcp://calc landed.
-	began := node.peerLabelGateGen.Load()
-	policy()
-	if err := node.decideProvider("calc-late", began, provider, providerPeer, nil, "mcp://calc"); !errors.Is(err, ErrProviderNotGranted) {
-		t.Fatalf("a check begun before the change = %v, want ErrProviderNotGranted", err)
-	}
-	if _, ok := cache.Get("calc-late"); ok {
-		t.Fatal("the verdict was cached")
-	}
-	// Begun before a change that still grants it: decided again, and stands.
-	policy("mcp://*")
-	began = node.peerLabelGateGen.Load()
+	// The previous rules grant mcp://calc; the new ones, landing after that
+	// approval, don't.
 	policy("mcp://calc")
-	if err := node.decideProvider("calc-again", began, provider, providerPeer, nil, "mcp://calc"); err != nil {
-		t.Fatalf("a check begun before a change that still grants it = %v", err)
+	changeAfterFirstVerdict("mcp://other")
+	if err := verify("mcp://calc"); !errors.Is(err, ErrProviderNotGranted) {
+		t.Fatalf("a grant withdrawn after the previous rules approved = %v, want ErrProviderNotGranted", err)
 	}
-	if _, ok := cache.Get("calc-again"); !ok {
-		t.Fatal("the verdict under the current policy was not cached")
+	if checks != 2 {
+		t.Fatalf("decided %d times, want 2", checks)
+	}
+	caller.providerChecked = nil
+	if err := verify("mcp://calc"); !errors.Is(err, ErrProviderNotGranted) {
+		t.Fatalf("after the change = %v, want ErrProviderNotGranted (nothing cached)", err)
+	}
+
+	// The previous rules refuse mcp://calc; the new ones, landing after that
+	// refusal, grant it.
+	changeAfterFirstVerdict("mcp://calc")
+	if err := verify("mcp://calc"); err != nil {
+		t.Fatalf("a grant given after the previous rules refused = %v, want nil", err)
+	}
+	if checks != 2 {
+		t.Fatalf("decided %d times, want 2", checks)
+	}
+
+	// A refusal under rules that stay in force stands at once.
+	caller.providerChecked = func() { checks++ }
+	checks = 0
+	if err := verify("mcp://unknown"); !errors.Is(err, ErrProviderNotGranted) || checks != 1 {
+		t.Fatalf("refusal under unchanged rules = %v after %d checks", err, checks)
 	}
 }

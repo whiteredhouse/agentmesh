@@ -286,14 +286,19 @@ const providerPolicyAttempts = 3
 // the fetch). A verdict stands only under the policy it was reached with:
 // if the policy changed meanwhile, the same credential is checked again
 // under the new rules, so no request is sent, or verdict cached, on a
-// grant the current policy no longer gives.
+// grant the current policy no longer gives, and no request is refused on
+// one it no longer withholds.
 func (n *AgentMeshNode) decideProvider(key string, gen uint64, providerBiscuit []byte, peerID peer.ID, required map[string]string, service string) error {
 	for attempt := 1; ; attempt++ {
-		if err := n.checkProvider(providerBiscuit, peerID, required, service); err != nil {
-			return err
+		err := n.checkProvider(providerBiscuit, peerID, required, service)
+		if n.providerChecked != nil {
+			n.providerChecked()
 		}
-		if n.rememberProvider(key, gen) {
+		if err == nil && n.rememberProvider(key, gen) {
 			return nil
+		}
+		if err != nil && n.policyUnchanged(gen) {
+			return err
 		}
 		if attempt == providerPolicyAttempts {
 			return fmt.Errorf("provider %s: %w: the mesh policy changed during each of %d checks", peerID, ErrProviderUnreachable, attempt)
@@ -302,6 +307,14 @@ func (n *AgentMeshNode) decideProvider(key string, gen uint64, providerBiscuit [
 		// check reads rules at least as new as this generation.
 		gen = n.peerLabelGateGen.Load()
 	}
+}
+
+// policyUnchanged reports whether the mesh policy is still the one of
+// generation gen, so a refusal reached under it stands.
+func (n *AgentMeshNode) policyUnchanged(gen uint64) bool {
+	n.MeshPolicyMu.RLock()
+	defer n.MeshPolicyMu.RUnlock()
+	return n.peerLabelGateGen.Load() == gen
 }
 
 // rememberProvider caches a positive provider verdict reached under the
