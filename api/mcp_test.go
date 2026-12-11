@@ -15,11 +15,13 @@
 package api
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInspectJSONRPCMCPBody(t *testing.T) {
@@ -35,10 +37,18 @@ func TestInspectJSONRPCMCPBody(t *testing.T) {
 			wantTool:  "read_file",
 			wantAllow: false,
 		},
+		// The backend receives the name as the body states it. A name that
+		// only resembles a tool of allowed_tools is not that tool.
 		{
-			name:      "tools/call namespaced tool",
+			name:      "tools/call with a service prefix keeps the name of the body",
 			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp://github/get_pr"}}`,
-			wantTool:  "get_pr",
+			wantTool:  "mcp://github/get_pr",
+			wantAllow: false,
+		},
+		{
+			name:      "tools/call with spaces around the name keeps the name of the body",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":" read_file "}}`,
+			wantTool:  " read_file ",
 			wantAllow: false,
 		},
 		{
@@ -65,6 +75,20 @@ func TestInspectJSONRPCMCPBody(t *testing.T) {
 			wantTool:  "",
 			wantAllow: true,
 		},
+		// allowed_tools grants tools. A list of the resources or of the
+		// prompts is not a session method, as on a /mesh/mcp stream.
+		{
+			name:      "resources/list is not a session method",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"resources/list"}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
+			name:      "prompts/list is not a session method",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"prompts/list"}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
 		{
 			name:      "resources/read is not auth-free",
 			body:      `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///secret"}}`,
@@ -83,6 +107,62 @@ func TestInspectJSONRPCMCPBody(t *testing.T) {
 			wantTool:  "",
 			wantAllow: false,
 		},
+		// The body goes to the backend as the same bytes. A member that two
+		// parsers read differently names no tool and no handshake method.
+		{
+			name:      "method again in upper case",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_file"},"METHOD":"ping"}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
+			name:      "params again in upper case",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_file"},"PARAMS":{"name":"read_file"}}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
+			name:      "tool name again in upper case",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_file","NAME":"read_file"}}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
+			name:      "params again with a letter that folds to s",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_file"},"paramſ":{"name":"read_file"}}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
+			name:      "method twice",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/call","params":{"name":"read_file"}}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
+			name:      "method twice, one escaped",
+			body:      `{"jsonrpc":"2.0","id":1,"\u006dethod":"ping","method":"tools/call","params":{"name":"read_file"}}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
+			name:      "tool name twice",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","name":"delete_file"}}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
+			name:      "second message after the first",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"ping"} {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_file"}}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
+			name:      "arguments may repeat the member names",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"name":"a","NAME":"b","method":"ping","params":{}}}}`,
+			wantTool:  "read_file",
+			wantAllow: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -95,8 +175,48 @@ func TestInspectJSONRPCMCPBody(t *testing.T) {
 	}
 }
 
+// A task rule checks the tool that the backend receives. A name with a
+// service prefix, or with spaces around it, is not the tool of allowed_tools
+// that it resembles: the backend gets the name with the prefix and the
+// spaces, and the service of the prefix is not the service that was checked.
+func TestTaskRuleChecksTheToolNameAsTheBodyStatesIt(t *testing.T) {
+	rules := []*TaskAuthorizationRule{{Rules: []*TaskRule{{
+		AllowedServices: []string{"mcp://github"},
+		Operation:       &TaskOperation{AllowedTools: []string{"get_pr"}},
+	}}}}
+	for _, tc := range []struct {
+		name       string
+		tool       string
+		wantDenied bool
+	}{
+		{name: "the allowed tool", tool: "get_pr"},
+		{name: "prefix of the same service", tool: "mcp://github/get_pr", wantDenied: true},
+		{name: "prefix of another service", tool: "mcp://gitlab/get_pr", wantDenied: true},
+		{name: "space before", tool: " get_pr", wantDenied: true},
+		{name: "line feed after", tool: "get_pr\n", wantDenied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name, err := json.Marshal(tc.tool)
+			if err != nil {
+				t.Fatalf("encode tool name %q: %v", tc.tool, err)
+			}
+			body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":` + string(name) + `}}`
+			tool, allowInit := InspectJSONRPCMCPBody([]byte(body))
+			err = EvaluateTaskRules(rules, TaskRequestContext{
+				ServiceType:        "mcp",
+				ServiceName:        "github",
+				MCPTool:            tool,
+				AllowMCPStreamInit: allowInit,
+			}, time.Now())
+			if denied := err != nil; denied != tc.wantDenied {
+				t.Fatalf("tools/call of %q, checked as %q: denied = %v (%v), want %v", tc.tool, tool, denied, err, tc.wantDenied)
+			}
+		})
+	}
+}
+
 func TestInspectMCPHTTPRequestBody(t *testing.T) {
-	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp://git/status"}}`
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status"}}`
 	req := httptest.NewRequest(http.MethodPost, "/mcp/git", strings.NewReader(body))
 	tool, allowInit, err := InspectMCPHTTPRequestBody(req, 1024)
 	if err != nil {

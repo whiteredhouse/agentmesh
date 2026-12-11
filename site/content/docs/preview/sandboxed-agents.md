@@ -84,9 +84,11 @@ The sandbox still holds nothing. What changes is that the mesh, not the
 orchestrator, decides what each sandbox identity may call, and revoking the
 sandbox's role takes effect without touching the proxy. The
 [OpenShell sandboxes guide](../../guides/openshell/) runs this end to end on
-one machine with SPIRE, and the [Substrate actors guide](../../guides/substrate/)
+one machine with SPIRE, the [Substrate actors guide](../../guides/substrate/)
 does the same on a kind cluster through Substrate's credential provider
-contract.
+contract, and the [Wasmtime sandboxes guide](../../guides/wasmtime/) runs the
+same per-sandbox exchange in-process for capability-isolated WebAssembly guests
+without Docker or Kubernetes.
 
 ## Blueprint 2: Docker Sandbox (`docker sbx`) & Kubernetes `agent-sandbox`
 
@@ -159,6 +161,8 @@ Decision Point and Token Service:
   `TaskAuthorizationRule` chain (including MCP tool names in JSON-RPC bodies
   via `ext_proc`), and for `egress://` targets injects the brokered upstream
   credential into `Authorization` before the gateway forwards the request.
+  The node returns that credential only to a gateway that reaches it over the
+  Unix socket or with a verified client certificate.
 - **RFC 8693 backend token exchange (`POST /oauth/token`):**
   `agentgateway`'s built-in RFC 8693 token exchange policy can point directly
   at `http://agentmesh-node:8080/oauth/token` to exchange workload JWTs or narrow

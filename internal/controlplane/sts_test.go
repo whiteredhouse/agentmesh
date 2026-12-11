@@ -25,13 +25,16 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -290,7 +293,16 @@ func TestOIDCIssuerJWKSAndSTSToken(t *testing.T) {
 		{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}},
 		{Role: "analyst", Members: []string{"user:alice-sub"}},
 	}
-	if err := store.SavePolicyDocument(ctx, roles, bindings, nil); err != nil {
+	// The aud claim comes from the egress policy: the broker pins the audience
+	// that the /sts/token requests below name.
+	const wifAudience = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/agentmesh/providers/cp"
+	egress := []*api.EgressDestination{{
+		Name: "bigquery.googleapis.com",
+		Broker: &api.CredentialBroker{Kind: &api.CredentialBroker_OidcFederation{
+			OidcFederation: &api.OIDCFederation{TokenEndpoint: "https://sts.googleapis.com/v1/token", Audience: wifAudience},
+		}},
+	}}
+	if err := store.SavePolicyDocument(ctx, roles, bindings, egress); err != nil {
 		t.Fatalf("SavePolicyDocument: %v", err)
 	}
 
@@ -353,7 +365,7 @@ func TestOIDCIssuerJWKSAndSTSToken(t *testing.T) {
 	stsReq := &api.STSTokenRequest{
 		Biscuit:            exResp.BiscuitToken,
 		Destination:        "bigquery.googleapis.com",
-		Audience:           "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/agentmesh/providers/cp",
+		Audience:           wifAudience,
 		ChallengeUnixMs:    stsTs,
 		ChallengeSignature: stsSig,
 	}
@@ -735,7 +747,7 @@ func TestOAuth21AuthorizationCodePKCEAndTokenExchange(t *testing.T) {
 	if inspected.NodePeerID != nodePeerID.String() {
 		t.Fatalf("expected InspectVerifiedBiscuit to canonicalize NodePeerID to %q, got %q", nodePeerID.String(), inspected.NodePeerID)
 	}
-	if _, status, err := srv.authorizeBiscuitForEgress(ctx, nonCanonicalBiscuit, "bigquery.googleapis.com"); err == nil || status != http.StatusForbidden || !strings.Contains(err.Error(), "is banned") {
+	if _, status, err := srv.authorizeBiscuitForEgress(ctx, nonCanonicalBiscuit, "bigquery.googleapis.com", nil); err == nil || status != http.StatusForbidden || !strings.Contains(err.Error(), "is banned") {
 		t.Fatalf("expected authorizeBiscuitForEgress to reject banned CIDv1 peer ID with 403 'is banned', got status=%d err=%v", status, err)
 	}
 }
@@ -991,6 +1003,96 @@ func TestOAuthAndControlPlaneHardening(t *testing.T) {
 	}
 }
 
+// expires_in may only shorten the lifetime of a delegated Biscuit. A value
+// above 9223372036 seconds overflowed time.Duration to a negative number and
+// put an expiration before 1970 into the Biscuit (GHSA-qg99-6frq-2h5m).
+func TestOAuthTokenExchangeBoundsExpiresIn(t *testing.T) {
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	srv, store, baseURL := setupTestServer(t, issuer)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx := context.Background()
+	if err := store.SavePolicyDocument(ctx,
+		[]*api.PolicyRole{{Name: api.RoleNode, AllowedServices: []string{"*"}, AllowedTargets: []string{"*"}}},
+		[]*api.PolicyBinding{{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}}, nil); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+	keys, err := store.GetAllValidPublicKeys(ctx)
+	if err != nil {
+		t.Fatalf("GetAllValidPublicKeys: %v", err)
+	}
+	maxTTL := srv.config.DelegatedBiscuitTTL
+
+	for _, tc := range []struct {
+		name      string
+		expiresIn string
+		resource  string
+		// The Biscuit lapses more than longerThan and at most noLongerThan
+		// after the request.
+		longerThan   time.Duration
+		noLongerThan time.Duration
+	}{
+		{name: "60 shortens the lifetime", expiresIn: "60", noLongerThan: time.Minute},
+		{name: "largest value a time.Duration holds", expiresIn: "9223372036", longerThan: time.Minute, noLongerThan: maxTTL},
+		{name: "value that overflowed time.Duration", expiresIn: "9223372037", longerThan: time.Minute, noLongerThan: maxTTL},
+		{name: "value that overflowed time.Duration, with a task rule", expiresIn: "9223372037", resource: "mcp://weather", longerThan: time.Minute, noLongerThan: maxTTL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			form := url.Values{
+				"grant_type":         {api.GrantTypeTokenExchange},
+				"subject_token":      {mintOIDC(map[string]interface{}{"sub": "alice-sub", "email": "alice@example.com", "email_verified": true})},
+				"subject_token_type": {api.TokenTypeIDToken},
+				"expires_in":         {tc.expiresIn},
+			}
+			if tc.resource != "" {
+				form.Set("resource", tc.resource)
+			}
+			before := time.Now()
+			resp, err := http.PostForm(baseURL+"/oauth/token", form)
+			if err != nil {
+				t.Fatalf("POST /oauth/token: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read /oauth/token response: %v", err)
+			}
+			after := time.Now()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("POST /oauth/token with expires_in=%s returned %d, want 200: %s", tc.expiresIn, resp.StatusCode, body)
+			}
+			var out struct {
+				AccessToken string `json:"access_token"`
+			}
+			if err := json.Unmarshal(body, &out); err != nil {
+				t.Fatalf("parse /oauth/token response: %v", err)
+			}
+			raw, err := base64.StdEncoding.DecodeString(out.AccessToken)
+			if err != nil {
+				t.Fatalf("decode access_token: %v", err)
+			}
+
+			claims, err := identity.InspectVerifiedBiscuit(raw, keys, srv.config.BiscuitTimeout)
+			if err != nil {
+				t.Fatalf("InspectVerifiedBiscuit refused the Biscuit minted for expires_in=%s: %v", tc.expiresIn, err)
+			}
+			if !claims.Expiration.After(before.Add(tc.longerThan)) || claims.Expiration.After(after.Add(tc.noLongerThan)) {
+				t.Errorf("expires_in=%s: Biscuit lapses %s after the request, want more than %s and at most %s",
+					tc.expiresIn, claims.Expiration.Sub(before).Round(time.Second), tc.longerThan, tc.noLongerThan)
+			}
+			if tc.resource == "" {
+				return
+			}
+			if len(claims.TaskRules) != 1 {
+				t.Fatalf("Biscuit carries %d task rules, want 1", len(claims.TaskRules))
+			}
+			if exp := claims.TaskRules[0].GetExpireTime(); !exp.IsValid() || !exp.AsTime().After(after) {
+				t.Errorf("task rule expire_time = %v, want an instant after the request", exp.AsTime())
+			}
+		})
+	}
+}
+
 // Expired revocations leave the in-memory set as writes accumulate, not only
 // when /revocations is read, and the set stays bounded by its live entries.
 func TestRevokeBiscuitIDPrunesExpiredEntries(t *testing.T) {
@@ -1030,7 +1132,16 @@ func TestSTSTokenBorderCrossingNamesTheOriginPeer(t *testing.T) {
 	bindings := []*api.PolicyBinding{
 		{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}},
 	}
-	if err := store.SavePolicyDocument(context.Background(), roles, bindings, nil); err != nil {
+	// The aud claim comes from the egress policy: the broker pins the audience
+	// that the allowed request below names.
+	const wifAudience = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/agentmesh/providers/cp"
+	egress := []*api.EgressDestination{{
+		Name: "bigquery.googleapis.com",
+		Broker: &api.CredentialBroker{Kind: &api.CredentialBroker_OidcFederation{
+			OidcFederation: &api.OIDCFederation{TokenEndpoint: "https://sts.googleapis.com/v1/token", Audience: wifAudience},
+		}},
+	}}
+	if err := store.SavePolicyDocument(context.Background(), roles, bindings, egress); err != nil {
 		t.Fatalf("SavePolicyDocument: %v", err)
 	}
 
@@ -1104,7 +1215,7 @@ func TestSTSTokenBorderCrossingNamesTheOriginPeer(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	if status := postSTS("bigquery.googleapis.com", "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/agentmesh/providers/cp"); status != http.StatusOK {
+	if status := postSTS("bigquery.googleapis.com", wifAudience); status != http.StatusOK {
 		t.Fatalf("POST /sts/token for bigquery.googleapis.com returned %d, want 200", status)
 	}
 	if status := postSTS("api.github.com", "https://api.github.com"); status != http.StatusForbidden {
@@ -1126,5 +1237,409 @@ func TestSTSTokenBorderCrossingNamesTheOriginPeer(t *testing.T) {
 	}
 	if !seen["allow"] || !seen["deny"] {
 		t.Fatalf("got Border Crossing lines for decisions %v, want allow and deny", seen)
+	}
+}
+
+// TestSTSTokenBorderCrossingDeniesBeforeBiscuit checks that the two /sts/token
+// refusals that happen before the caller's Biscuit is verified (served_by and
+// audience) still write a Border Crossing deny line naming the calling node,
+// the destination, the requested audience and the reason, with client_peer_id
+// left empty because nothing in the Biscuit has been verified yet.
+func TestSTSTokenBorderCrossingDeniesBeforeBiscuit(t *testing.T) {
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	srv, store, baseURL := setupTestServer(t, issuer)
+	defer func() { _ = srv.Close() }()
+
+	const (
+		servedByDest = "s3.amazonaws.com"
+		audienceDest = "bigquery.googleapis.com"
+		policyAud    = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/agentmesh/providers/cp"
+	)
+	roles := []*api.PolicyRole{
+		{Name: api.RoleNode, AllowedServices: []string{"egress://" + servedByDest, "egress://" + audienceDest}, AllowedTargets: []string{"*"}},
+		{Name: "egress-gateway", AllowedServices: []string{"egress://" + servedByDest}, AllowedTargets: []string{"*"}},
+	}
+	bindings := []*api.PolicyBinding{
+		{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}},
+	}
+	egress := []*api.EgressDestination{
+		{
+			Name:     servedByDest,
+			ServedBy: []string{"egress-gateway"},
+			Broker: &api.CredentialBroker{
+				Kind: &api.CredentialBroker_AwsAssumeRole{
+					AwsAssumeRole: &api.AWSAssumeRole{RoleArn: "arn:aws:iam::123456789012:role/agentmesh-s3"},
+				},
+			},
+		},
+		{
+			Name: audienceDest,
+			Broker: &api.CredentialBroker{
+				Kind: &api.CredentialBroker_OidcFederation{
+					OidcFederation: &api.OIDCFederation{
+						TokenEndpoint: "https://sts.googleapis.com/v1/token",
+						Audience:      policyAud,
+					},
+				},
+			},
+		},
+	}
+	if err := store.SavePolicyDocument(context.Background(), roles, bindings, egress); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+
+	_, _, originBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+	egressPriv, egressPeerID, egressBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+	// A Task Biscuit bound to the origin peer: if either refusal were logged
+	// only after the Biscuit verified, the line would carry that peer.
+	taskBiscuit, err := identity.AttenuateBiscuit(originBiscuit, &api.TaskAuthorizationRule{
+		Name:  "export",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"egress://" + servedByDest, "egress://" + audienceDest}}},
+	})
+	if err != nil {
+		t.Fatalf("attenuate the Member Biscuit: %v", err)
+	}
+
+	const subsystem = "agentmesh-control-plane"
+	prevLevel, err := golog.SubsystemLevelName(subsystem)
+	if err != nil {
+		t.Fatalf("read the %s log level: %v", subsystem, err)
+	}
+	if err := golog.SetLogLevel(subsystem, "info"); err != nil {
+		t.Fatalf("set the %s log level: %v", subsystem, err)
+	}
+	t.Cleanup(func() { _ = golog.SetLogLevel(subsystem, prevLevel) })
+
+	// The pipe sees every logger, including other tests running in parallel,
+	// so the reader keeps only this egress node's /sts/token lines.
+	pipe := golog.NewPipeReader()
+	t.Cleanup(func() { _ = pipe.Close() })
+	crossings := make(chan map[string]any, 4)
+	go func() {
+		scanner := bufio.NewScanner(pipe)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+		for scanner.Scan() {
+			var entry map[string]any
+			if json.Unmarshal(scanner.Bytes(), &entry) != nil {
+				continue
+			}
+			if entry["msg"] == "Border Crossing" && entry["endpoint"] == "/sts/token" && entry["actor_node"] == egressPeerID.String() {
+				crossings <- entry
+			}
+		}
+	}()
+
+	postSTS := func(destination, audience string) int {
+		t.Helper()
+		ts := time.Now().UnixMilli()
+		sig, err := egressPriv.Sign(api.STSTokenChallenge(egressPeerID.String(), ts))
+		if err != nil {
+			t.Fatalf("sign the STS challenge: %v", err)
+		}
+		reqBytes, err := proto.Marshal(&api.STSTokenRequest{
+			Biscuit:            taskBiscuit,
+			Destination:        destination,
+			Audience:           audience,
+			ChallengeUnixMs:    ts,
+			ChallengeSignature: sig,
+		})
+		if err != nil {
+			t.Fatalf("marshal STSTokenRequest: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodPost, baseURL+"/sts/token", bytes.NewReader(reqBytes))
+		if err != nil {
+			t.Fatalf("build POST /sts/token: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(egressBiscuit))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /sts/token for %s: %v", destination, err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	cases := []struct {
+		name        string
+		destination string
+		audience    string
+		reason      string
+	}{
+		{
+			name:        "served_by",
+			destination: servedByDest,
+			audience:    "sts.amazonaws.com",
+			reason:      "calling node " + egressPeerID.String() + " is not in served_by for egress://" + servedByDest,
+		},
+		{
+			name:        "audience",
+			destination: audienceDest,
+			audience:    "https://evil.example.com",
+			reason:      `requested audience "https://evil.example.com" does not match policy audience for egress://` + audienceDest,
+		},
+		{
+			name:        "audience, destination with no broker",
+			destination: "api.example.com",
+			audience:    policyAud,
+			reason:      `requested audience "` + policyAud + `" does not match policy audience for egress://api.example.com`,
+		},
+	}
+	for _, tc := range cases {
+		if status := postSTS(tc.destination, tc.audience); status != http.StatusForbidden {
+			t.Fatalf("%s: POST /sts/token for %s returned %d, want 403", tc.name, tc.destination, status)
+		}
+		select {
+		case entry := <-crossings:
+			if entry["decision"] != "deny" {
+				t.Fatalf("%s: Border Crossing decision = %v, want deny", tc.name, entry["decision"])
+			}
+			if entry["direction"] != "outbound" {
+				t.Errorf("%s: Border Crossing direction = %v, want outbound", tc.name, entry["direction"])
+			}
+			if entry["destination"] != tc.destination {
+				t.Errorf("%s: Border Crossing destination = %v, want %s", tc.name, entry["destination"], tc.destination)
+			}
+			if entry["audience"] != tc.audience {
+				t.Errorf("%s: Border Crossing audience = %v, want the requested %s", tc.name, entry["audience"], tc.audience)
+			}
+			if entry["reason"] != tc.reason {
+				t.Errorf("%s: Border Crossing reason = %v, want %q", tc.name, entry["reason"], tc.reason)
+			}
+			if cp, ok := entry["client_peer_id"]; ok && cp != "" {
+				t.Errorf("%s: Border Crossing client_peer_id = %v, want empty", tc.name, cp)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: no Border Crossing line for the refused /sts/token request", tc.name)
+		}
+	}
+	select {
+	case entry := <-crossings:
+		t.Fatalf("got an extra Border Crossing line %v, want exactly one per refusal", entry)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// postSTSToken calls POST /sts/token as the node that holds priv and cred, with
+// cred as the caller's Biscuit. It returns the status and, for a 200, the aud
+// claim of the minted JWT.
+func postSTSToken(t *testing.T, baseURL string, priv crypto.PrivKey, id peer.ID, cred []byte, destination, audience string) (int, string) {
+	t.Helper()
+	ts := time.Now().UnixMilli()
+	sig, err := priv.Sign(api.STSTokenChallenge(id.String(), ts))
+	if err != nil {
+		t.Fatalf("sign the STS challenge: %v", err)
+	}
+	reqBytes, err := proto.Marshal(&api.STSTokenRequest{
+		Biscuit:            cred,
+		Destination:        destination,
+		Audience:           audience,
+		ChallengeUnixMs:    ts,
+		ChallengeSignature: sig,
+	})
+	if err != nil {
+		t.Fatalf("marshal STSTokenRequest: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/sts/token", bytes.NewReader(reqBytes))
+	if err != nil {
+		t.Fatalf("build POST /sts/token: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(cred))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /sts/token for %s: %v", destination, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the /sts/token response for %s: %v", destination, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, ""
+	}
+	var out api.STSTokenResponse
+	if err := proto.Unmarshal(body, &out); err != nil {
+		t.Fatalf("unmarshal STSTokenResponse: %v", err)
+	}
+	var claims jwt.MapClaims
+	if _, _, err := jwt.NewParser().ParseUnverified(out.GetJwt(), &claims); err != nil {
+		t.Fatalf("parse the minted JWT: %v", err)
+	}
+	aud, ok := claims["aud"].(string)
+	if !ok {
+		t.Fatalf("minted JWT aud = %v, want one string", claims["aud"])
+	}
+	return resp.StatusCode, aud
+}
+
+// TestSTSTokenAudienceComesFromPolicy checks that the aud claim of a border
+// JWT is the audience the egress policy gives the destination, and that a
+// node cannot ask for another one. Before the fix, a node that might reach a
+// destination with no broker received a JWT with the audience that the broker
+// of another destination pins, although served_by of that destination
+// excluded the node.
+func TestSTSTokenAudienceComesFromPolicy(t *testing.T) {
+	const (
+		// No egress entry, so no broker and no pinned audience.
+		openDest = "api.example.com"
+		// Served by the gateway alone. Its broker pins pinnedAud.
+		pinnedDest = "storage.googleapis.com"
+		pinnedAud  = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/agentmesh/providers/cp"
+		// No egress entry. Its default audience is the one vaultDest pins.
+		shadowDest = "internal.example.com"
+		vaultDest  = "vault.example.com"
+	)
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	srv, store, baseURL := setupTestServer(t, issuer)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx := context.Background()
+	nodeRole := &api.PolicyRole{Name: api.RoleNode, AllowedServices: []string{"egress://*"}, AllowedTargets: []string{"*"}}
+	nodeBinding := &api.PolicyBinding{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}
+	if err := store.SavePolicyDocument(ctx, []*api.PolicyRole{nodeRole}, []*api.PolicyBinding{nodeBinding}, nil); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+	gatewayPriv, gatewayID, gatewayBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+	otherPriv, otherID, otherBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+
+	federation := func(audience string) *api.CredentialBroker {
+		return &api.CredentialBroker{Kind: &api.CredentialBroker_OidcFederation{
+			OidcFederation: &api.OIDCFederation{TokenEndpoint: "https://sts.googleapis.com/v1/token", Audience: audience},
+		}}
+	}
+	if err := store.SavePolicyDocument(ctx,
+		[]*api.PolicyRole{nodeRole, {Name: "egress-gateway", AllowedServices: []string{"egress://*"}, AllowedTargets: []string{"*"}}},
+		[]*api.PolicyBinding{nodeBinding, {Role: "egress-gateway", Members: []string{"node:" + gatewayID.String()}}},
+		[]*api.EgressDestination{
+			{Name: pinnedDest, ServedBy: []string{"egress-gateway"}, Broker: federation(pinnedAud)},
+			{Name: vaultDest, ServedBy: []string{"egress-gateway"}, Broker: federation("https://" + shadowDest)},
+		},
+	); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		gateway     bool // the gateway node calls, else a node outside served_by
+		destination string
+		audience    string
+		wantStatus  int
+		wantAud     string
+	}{
+		{name: "no broker, the audience another destination pins", destination: openDest, audience: pinnedAud, wantStatus: http.StatusForbidden},
+		{name: "no broker, an arbitrary audience", destination: openDest, audience: "https://evil.example.com", wantStatus: http.StatusForbidden},
+		{name: "no broker, no audience", destination: openDest, wantStatus: http.StatusOK, wantAud: "https://" + openDest},
+		{name: "no broker, the default audience", destination: openDest, audience: "https://" + openDest, wantStatus: http.StatusOK, wantAud: "https://" + openDest},
+		{name: "broker, its pinned audience", gateway: true, destination: pinnedDest, audience: pinnedAud, wantStatus: http.StatusOK, wantAud: pinnedAud},
+		{name: "broker, no audience", gateway: true, destination: pinnedDest, wantStatus: http.StatusOK, wantAud: pinnedAud},
+		{name: "broker, another audience", gateway: true, destination: pinnedDest, audience: "https://" + pinnedDest, wantStatus: http.StatusForbidden},
+		{name: "no broker, the default is the audience another destination pins", destination: shadowDest, wantStatus: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			priv, id, cred := otherPriv, otherID, otherBiscuit
+			if tc.gateway {
+				priv, id, cred = gatewayPriv, gatewayID, gatewayBiscuit
+			}
+			status, aud := postSTSToken(t, baseURL, priv, id, cred, tc.destination, tc.audience)
+			if status != tc.wantStatus {
+				t.Fatalf("POST /sts/token for %s with audience %q returned %d (aud %q), want %d", tc.destination, tc.audience, status, aud, tc.wantStatus)
+			}
+			if aud != tc.wantAud {
+				t.Errorf("POST /sts/token for %s with audience %q minted aud %q, want %q", tc.destination, tc.audience, aud, tc.wantAud)
+			}
+		})
+	}
+}
+
+// failingEgressStore is a store whose next reads of the egress policy fail,
+// the way a database that stopped answering looks to the control plane.
+type failingEgressStore struct {
+	storage.Store
+	failNext atomic.Int32
+}
+
+func (f *failingEgressStore) GetEgressDestinations(ctx context.Context) ([]*api.EgressDestination, error) {
+	if f.failNext.Add(-1) >= 0 {
+		return nil, errors.New("store: connection refused")
+	}
+	return f.Store.GetEgressDestinations(ctx)
+}
+
+// TestSTSTokenRefusesWhenEgressPolicyReadFails checks that /sts/token mints
+// nothing when it cannot read the egress policy. Before the fix, a failed read
+// skipped the served_by check and the audience check, and a later read that
+// succeeded let the request through.
+func TestSTSTokenRefusesWhenEgressPolicyReadFails(t *testing.T) {
+	const destination = "s3.amazonaws.com"
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	dbPath := filepath.Join(t.TempDir(), "control-plane.db")
+	sqlStore, err := storage.NewSQLStore("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLStore: %v", err)
+	}
+	store := &failingEgressStore{Store: sqlStore}
+	srv, err := NewServer(Options{
+		ListenAddr: "127.0.0.1:0", DriverName: "sqlite", DataSourceName: dbPath,
+		OIDCIssuer: issuer, AllowedAudiences: []string{"agentmesh-audience"},
+		InsecureSkipTLSVerify: true, BiscuitTimeout: 10 * time.Second,
+	}, store)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start the control plane: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = sqlStore.Close()
+	})
+	baseURL := "http://" + srv.listener.Addr().String()
+
+	ctx := context.Background()
+	nodeRole := &api.PolicyRole{Name: api.RoleNode, AllowedServices: []string{"egress://" + destination}, AllowedTargets: []string{"*"}}
+	nodeBinding := &api.PolicyBinding{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}
+	if err := store.SavePolicyDocument(ctx, []*api.PolicyRole{nodeRole}, []*api.PolicyBinding{nodeBinding}, nil); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+	gatewayPriv, gatewayID, gatewayBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+	otherPriv, otherID, otherBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+	if err := store.SavePolicyDocument(ctx,
+		[]*api.PolicyRole{nodeRole, {Name: "egress-gateway", AllowedServices: []string{"egress://" + destination}, AllowedTargets: []string{"*"}}},
+		[]*api.PolicyBinding{nodeBinding, {Role: "egress-gateway", Members: []string{"node:" + gatewayID.String()}}},
+		[]*api.EgressDestination{{
+			Name:     destination,
+			ServedBy: []string{"egress-gateway"},
+			Broker: &api.CredentialBroker{Kind: &api.CredentialBroker_AwsAssumeRole{
+				AwsAssumeRole: &api.AWSAssumeRole{RoleArn: "arn:aws:iam::123456789012:role/agentmesh-s3"},
+			}},
+		}},
+	); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		gateway  bool // the gateway node calls, else a node outside served_by
+		audience string
+		failures int32
+		want     int
+	}{
+		{name: "gateway, the store answers", gateway: true, want: http.StatusOK},
+		{name: "outside served_by, the store answers", want: http.StatusForbidden},
+		{name: "outside served_by, the first read fails", failures: 1, want: http.StatusInternalServerError},
+		{name: "gateway, foreign audience, two reads fail", gateway: true, audience: "https://evil.example.com", failures: 2, want: http.StatusInternalServerError},
+		{name: "gateway, every read fails", gateway: true, failures: 1000, want: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			priv, id, cred := otherPriv, otherID, otherBiscuit
+			if tc.gateway {
+				priv, id, cred = gatewayPriv, gatewayID, gatewayBiscuit
+			}
+			store.failNext.Store(tc.failures)
+			status, aud := postSTSToken(t, baseURL, priv, id, cred, destination, tc.audience)
+			if status != tc.want {
+				t.Fatalf("POST /sts/token with %d failing reads of the egress policy returned %d (aud %q), want %d", tc.failures, status, aud, tc.want)
+			}
+		})
 	}
 }

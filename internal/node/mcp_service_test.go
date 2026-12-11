@@ -16,14 +16,161 @@ package node
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// The params of a tools/call go to the backend as the same bytes. When they
+// state the tool name twice, the task check must refuse the call: the name it
+// would check is not the name every backend reads.
+func TestMCPService_TaskCheckRefusesAToolNamedTwice(t *testing.T) {
+	svc := &MCPService{baseService: baseService{
+		info: &api.ServiceInfo{Name: "weather", Type: api.ServiceType_SERVICE_TYPE_MCP},
+	}}
+	reqCtx := RequestContext{TaskRules: []*api.TaskAuthorizationRule{{
+		Name: "only-get-weather",
+		Rules: []*api.TaskRule{{
+			AllowedServices: []string{"mcp://weather"},
+			Operation:       &api.TaskOperation{AllowedTools: []string{"get_weather"}},
+		}},
+	}}}
+	id, err := jsonrpc.MakeID(float64(1))
+	if err != nil {
+		t.Fatalf("MakeID: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		params     string
+		wantDenied bool
+	}{
+		{name: "allowed tool", params: `{"name":"get_weather"}`},
+		{name: "allowed name after another name in upper case", params: `{"name":"drop_table","NAME":"get_weather"}`, wantDenied: true},
+		{name: "allowed name after another name", params: `{"name":"drop_table","name":"get_weather"}`, wantDenied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := svc.authorizeMCPRequest(&jsonrpc.Request{ID: id, Method: "tools/call", Params: []byte(tc.params)}, reqCtx)
+			if !tc.wantDenied {
+				if resp != nil {
+					t.Fatalf("tools/call with params %s was refused: %v, want it allowed", tc.params, resp.Error)
+				}
+				return
+			}
+			if resp == nil {
+				t.Fatalf("tools/call with params %s was allowed, want it refused", tc.params)
+			}
+			var rpcErr *jsonrpc.Error
+			if !errors.As(resp.Error, &rpcErr) || rpcErr.Code != jsonrpc.CodeInvalidParams {
+				t.Fatalf("tools/call with params %s got error %v, want code %d (invalid params)", tc.params, resp.Error, jsonrpc.CodeInvalidParams)
+			}
+		})
+	}
+}
+
+// A message with no id gets no answer, and a server must not run a request
+// that comes as one. A backend on a generic JSON-RPC library can run it.
+// Under a task-scoped credential, a message with no id goes to the backend
+// only when its method is a notification.
+func TestMCPService_TaskCheckAllowsOnlyANotificationWithNoID(t *testing.T) {
+	svc := &MCPService{baseService: baseService{
+		info: &api.ServiceInfo{Name: "weather", Type: api.ServiceType_SERVICE_TYPE_MCP},
+	}}
+	reqCtx := RequestContext{TaskRules: []*api.TaskAuthorizationRule{{
+		Name: "only-get-weather",
+		Rules: []*api.TaskRule{{
+			AllowedServices: []string{"mcp://weather"},
+			Operation:       &api.TaskOperation{AllowedTools: []string{"get_weather"}},
+		}},
+	}}}
+
+	for _, tc := range []struct {
+		name        string
+		method      string
+		params      string
+		wantAllowed bool
+	}{
+		{name: "initialized notification", method: "notifications/initialized", wantAllowed: true},
+		{name: "cancelled notification", method: "notifications/cancelled", params: `{"requestId":1}`, wantAllowed: true},
+		{name: "call of a forbidden tool", method: "tools/call", params: `{"name":"drop_table"}`},
+		{name: "call of an allowed tool", method: "tools/call", params: `{"name":"get_weather"}`},
+		{name: "method that the task denies with an id", method: "resources/read", params: `{"uri":"file:///etc/passwd"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := svc.authorizeMCPRequest(&jsonrpc.Request{Method: tc.method, Params: []byte(tc.params)}, reqCtx)
+			if allowed := resp == nil; allowed != tc.wantAllowed {
+				t.Fatalf("%s with no id: allowed = %v, want %v", tc.method, allowed, tc.wantAllowed)
+			}
+		})
+	}
+}
+
+// A task rule with allowed_tools decides a request in the same way on a
+// /mesh/mcp stream and on HTTP: the two enforcement points take the session
+// methods from api.MCPSessionMethod. allowed_tools grants tools, so a list of
+// the resources or of the prompts is denied on both.
+func TestMCPService_TaskCheckDecidesARequestAsTheHTTPInspection(t *testing.T) {
+	svc := &MCPService{baseService: baseService{
+		info: &api.ServiceInfo{Name: "weather", Type: api.ServiceType_SERVICE_TYPE_MCP},
+	}}
+	rules := []*api.TaskAuthorizationRule{{
+		Name: "only-get-weather",
+		Rules: []*api.TaskRule{{
+			AllowedServices: []string{"mcp://weather"},
+			Operation:       &api.TaskOperation{AllowedTools: []string{"get_weather"}},
+		}},
+	}}
+	id, err := jsonrpc.MakeID(float64(1))
+	if err != nil {
+		t.Fatalf("MakeID: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		method      string
+		params      string
+		wantAllowed bool
+	}{
+		{name: "initialize", method: "initialize", wantAllowed: true},
+		{name: "server/discover", method: "server/discover", wantAllowed: true},
+		{name: "ping", method: "ping", wantAllowed: true},
+		{name: "tools/list", method: "tools/list", wantAllowed: true},
+		{name: "call of an allowed tool", method: "tools/call", params: `{"name":"get_weather"}`, wantAllowed: true},
+		{name: "call of a forbidden tool", method: "tools/call", params: `{"name":"drop_table"}`},
+		{name: "resources/list", method: "resources/list"},
+		{name: "prompts/list", method: "prompts/list"},
+		{name: "resources/read", method: "resources/read", params: `{"uri":"file:///etc/passwd"}`},
+		{name: "prompt with the name of an allowed tool", method: "prompts/get", params: `{"name":"get_weather"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onStream := svc.authorizeMCPRequest(&jsonrpc.Request{ID: id, Method: tc.method, Params: []byte(tc.params)}, RequestContext{TaskRules: rules}) == nil
+
+			body := `{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `"`
+			if tc.params != "" {
+				body += `,"params":` + tc.params
+			}
+			body += "}"
+			tool, allowInit := api.InspectJSONRPCMCPBody([]byte(body))
+			onHTTP := api.EvaluateTaskRules(rules, api.TaskRequestContext{
+				ServiceType:        "mcp",
+				ServiceName:        "weather",
+				MCPTool:            tool,
+				AllowMCPStreamInit: allowInit,
+			}, time.Now()) == nil
+
+			if onStream != tc.wantAllowed || onHTTP != tc.wantAllowed {
+				t.Fatalf("%s: allowed on a stream = %v, allowed on HTTP = %v, want %v on both", tc.method, onStream, onHTTP, tc.wantAllowed)
+			}
+		})
+	}
+}
 
 // newProbeBackend serves a real MCP server that exposes no tools at all.
 func newProbeBackend(t *testing.T) *httptest.Server {

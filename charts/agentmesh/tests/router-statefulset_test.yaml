@@ -81,6 +81,32 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --external-addr=/ip4/$(HOST_IP)/tcp/4501
 
+  - it: with several replicas announces no external address, so each router announces its own pod IP
+    set:
+      router.replicaCount: 2
+    documentSelector:
+      path: kind
+      value: StatefulSet
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --external-addr=/dns4/agentmesh-router/tcp/4501
+      - isNull:
+          path: spec.template.spec.containers[0].env
+
+  - it: externalAddrs still wins with several replicas
+    set:
+      router.replicaCount: 2
+      router.externalAddrs:
+        - /dns4/x/tcp/1
+    documentSelector:
+      path: kind
+      value: StatefulSet
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --external-addr=/dns4/x/tcp/1
+
   - it: keeps the key on a PVC, not emptyDir
     documentSelector:
       path: kind

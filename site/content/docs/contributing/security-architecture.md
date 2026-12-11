@@ -274,17 +274,45 @@ and evaluates it in host code alongside Block 0's Datalog policy. Within a
 single `TaskAuthorizationRule`, a request matches if it satisfies at least one
 `TaskRule` (an empty `rules` list denies everything). Across blocks `1..k`,
 semantics are strict intersection (logical AND): the request must satisfy
-Block 0 Datalog RBAC, arrive before every block's `expire_time`, and match at
-least one `TaskRule` in every appended block.
+Block 0 Datalog RBAC, arrive at or before every block's `expire_time`, and
+match at least one `TaskRule` in every appended block.
 
 #### Per-service-type PEP matching semantics
 
 | Service type | `allowed_services` | `operation.allowed_tools` | `operation.allowed_methods` & `allowed_paths` | `operation.allowed_permissions` & `allowed_resources` |
 | :--- | :--- | :--- | :--- | :--- |
-| **`mcp://<name>`** | Enforced on stream handshake & HTTP | Enforced on `tools/call` (`params.name`). At stream open (`initialize`, `tools/list`), tool name is not yet present so `allowed_tools` does not block opening the stream. | Enforced if the rule sets `allowed_methods` or `allowed_paths` (a raw libp2p stream has no HTTP facts, so HTTP constraints deny raw streams). | Ignored by wire PEP (consumed by `CloudTokenExchanger`). |
+| **`mcp://<name>`** | Enforced on stream handshake & HTTP | Enforced on `tools/call` (`params.name`). The requests that open or keep a session (`initialize`, `server/discover`, `ping`, `tools/list`) name no tool, so `allowed_tools` does not block them. Every other request is denied, on a stream and on HTTP: `allowed_tools` grants tools, not `resources/list` or `prompts/list`. | Enforced if the rule sets `allowed_methods` or `allowed_paths` (a raw libp2p stream has no HTTP facts, so HTTP constraints deny raw streams). | Ignored by wire PEP (consumed by `CloudTokenExchanger`). |
 | **`inference://<name>`**, **`a2a://<name>`** | Enforced on HTTP request | A rule with non-empty `allowed_tools` requires an MCP tool name and does not match plain HTTP requests. | Enforced against request `Method` and `Path` when non-empty. | Ignored by wire PEP. |
 | **`egress://<name>`** | Enforced on HTTP request & TCP `CONNECT` | Must be empty for an HTTP or TCP rule to match. | Enforced against `Method` and `Path` when non-empty (a TCP `CONNECT` tunnel has `Method: "CONNECT"` and `Path: ""`, so any rule with `allowed_paths` denies a tunnel). | Intersected across blocks `1..k` and translated by `CloudTokenExchanger` at egress. |
 | **`system://<name>`** | Enforced on stream handshake | Enforced when a tool call is made. | Same as `mcp://`. | Ignored by wire PEP. |
+
+The enforcement point reads the method and the tool name (`params.name`) from
+a JSON-RPC message that the backend then reads with its own parser. The two
+must read the same call. The tool name is checked as the message states it:
+a name with spaces around it, or with a `scheme://service/` prefix, is not
+the tool of `allowed_tools` that it resembles, because the backend receives
+that name unchanged. A message that states
+`method`, `params` or the tool `name` more than once, or in a different letter
+case (`"METHOD"`, which a case-insensitive JSON parser reads as `method`),
+names no tool and no handshake method. A rule with `allowed_tools` then denies
+the request on HTTP. On a `/mesh/mcp` stream, the node answers such a
+`tools/call` under a task-scoped credential with JSON-RPC `-32602` (invalid
+params) and does not send it to the backend. Under such a credential, the
+node sends a message with no `id` on that stream to the backend only when its
+method starts with `notifications/`; it drops any other and logs a warning,
+because JSON-RPC allows no answer to a message with no `id`. A command-backed
+MCP service reads one message for each line of its standard input, so the
+node removes the line breaks between the JSON tokens of a message before it
+writes the message there.
+
+The node applies these checks to each message of a session.
+The TypeScript and Python SDKs do not serve MCP. Their authorizer
+(`authorizeCaller`, `authorize_caller`) decides one request: under a rule with
+`allowed_tools` it allows a request that names no tool only when the
+application sets `allowMCPStreamInit` (`allow_mcp_stream_init`), and it infers
+nothing from the protocol. An application that serves MCP on that authorizer
+must authorize each message: a session request with the flag, a `tools/call`
+with its `params.name`, and every other request with neither.
 
 #### One authorizer assembly for every PEP
 
@@ -300,7 +328,10 @@ or control-plane caller); `MeshPolicy` says what the PEP adds (its own
 `target_fact()`s, local attenuation, the synced mesh rules). The assembly
 always adds `BaselineTargetCheck`, the baseline policies and rules, and
 `expiration()`, so a PEP cannot leave one out, and an absent field means "not
-present" (fails closed), never "unrestricted". `MeshRequest.TaskRequest()`
+present" (fails closed), never "unrestricted". After the authorizer passes,
+the assembly also compares `expiration()` with the current time in Go,
+because Datalog stores a date as unsigned seconds and reads an expiration
+before 1970 as a far future date. `MeshRequest.TaskRequest()`
 derives the `TaskAuthorizationRule` context from the same value. A rule
 added to one path therefore reaches every path; the only intended
 differences are the inputs a path does not have (no connection peer on an
@@ -371,8 +402,9 @@ as a standard OIDC issuer:
 | :--- | :--- |
 | **Signing key** | **ES256** (P-256 ECDSA), rotated with overlap and `kid` (`internal/controlplane/sts.go`). Google Cloud and AWS STS accept RS256 and ES256, not Ed25519; Ed25519 remains the Biscuit authority key. |
 | **Discovery & JWKS** | `GET /.well-known/openid-configuration` and `GET /jwks` on the control plane. For air-gapped or private control planes, the JWKS can be uploaded directly to the cloud workload identity pool. |
-| **Mint endpoint** | `POST /sts/token` (protobuf over HTTP): accepts the caller's Biscuit and `destination` name, verifies the Biscuit and the full `tar_block` chain against `egress://<destination>`, writes a `Border Crossing` audit log, and returns a short-lived ES256 JWT. In the `/sts/token` lines, `actor_node` is the egress node that called it and `client_peer_id` is the origin peer the caller's Biscuit is bound to, on allow and on deny once the Biscuit has verified; in the `/token/exchange` lines, `actor_node` is the exchanging node, which becomes that Biscuit's `client_peer_id`. |
+| **Mint endpoint** | `POST /sts/token` (protobuf over HTTP): accepts the caller's Biscuit and `destination` name, verifies the Biscuit and the full `tar_block` chain against `egress://<destination>`, writes a `Border Crossing` audit log, and returns a short-lived ES256 JWT. In the `/sts/token` lines, `actor_node` is the egress node that called it and `client_peer_id` is the origin peer the caller's Biscuit is bound to, on allow and on deny once the Biscuit has verified. The `served_by` and audience refusals, which happen after the node's PoP challenge but before the Biscuit is checked, also write a deny line, with the requested `audience` and `client_peer_id` empty; in the `/token/exchange` lines, `actor_node` is the exchanging node, which becomes that Biscuit's `client_peer_id`. |
 | **JWT claims** | `iss` = control plane URL; `sub` = caller principal (`email` or `issuer#subject`); `act` = `{"sub": "<egress_node_peer_id>"}`; `aud` = destination audience from `EgressDestination` (one audience per destination); `mesh_roles` = authority-block roles (mapped to `google.groups` for `principalSet` bindings); `mesh_task` = innermost `TaskAuthorizationRule.name` (audit-only). |
+| **Audience from policy only** | `aud` is the audience that the broker of the destination pins (`oidc_federation.audience`, or `sts.amazonaws.com` for `aws_assume_role`), and otherwise `https://<destination>`. The calling node cannot select it: the control plane refuses with 403 a request that names a different `audience`, and a request for a destination whose default audience the policy pins for another destination. If the control plane cannot read the egress policy, it refuses the request with 500 and mints no JWT. All `aws_assume_role` destinations share the audience `sts.amazonaws.com`, so `aud` does not separate one AWS destination from another. |
 | **TAR narrows, never selects** | Nothing in a holder-appended `tar_block` can select a broker, role ARN, service account, or audience; every claim that cloud IAM binds on (`sub`, `mesh_roles`, `act.sub`, `aud`) comes from Block 0 or the control plane's `EgressDestination` policy. |
 | **Caching** | The egress node caches minted border JWTs and upstream cloud tokens by Biscuit SHA-256 digest, keeping the control plane off the per-request hot path. |
 
@@ -393,8 +425,8 @@ as a standard OIDC issuer:
 
 #### Gateway integration (`agentmesh-node`)
 
-`agentmesh-node` exposes three standard gateway interfaces on its HTTP listener
-(`--bind-addr`):
+`agentmesh-node` exposes three standard gateway interfaces on its local API
+listeners (`--bind-addr` and `--socket-path`):
 
 1. Envoy `ext_authz` (`/ext_authz` and
    `/envoy.service.auth.v3.Authorization/Check`) evaluates standing Datalog
@@ -404,10 +436,18 @@ as a standard OIDC issuer:
    `agentmesh-node` exchanges at the control plane into a delegated Biscuit. On `OK`
    it returns `X-Mesh-Biscuit`, `X-Mesh-Principal`, `X-Mesh-Roles`,
    `X-Mesh-Task-Id` and, for `egress://` targets with a credential broker, the
-   brokered upstream `Authorization` header.
+   brokered upstream `Authorization` header. An application on the same host
+   can send the same check, so the node returns the upstream credential only
+   when the transport authenticates the caller as the gateway: the Unix
+   socket, or TLS with a verified client certificate (`--tls-ca`). On any
+   other transport the node refuses the check with `403` and logs a warning.
+   The API token is not sufficient, because applications hold it.
 2. Envoy `ext_proc` (`/envoy.service.ext_proc.v3.ExternalProcessor/Process`)
    inspects buffered JSON-RPC request bodies so `operation.allowed_tools` on
-   MCP `tools/call` is enforced before injecting the upstream credential.
+   MCP `tools/call` is enforced before injecting the upstream credential. The
+   tool comes from the body only: a client can set any request header, so no
+   header names the tool on `ext_authz` or `ext_proc`. The transport rule of
+   `ext_authz` applies to the header mutations of `ext_proc` too.
 3. RFC 8693 Token Exchange (`POST /oauth/token`) and MCP OAuth 2.1 accept
    `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` with a JWT or
    Biscuit `subject_token` and optional `TaskAuthorizationRule` (in `options`,
@@ -651,3 +691,18 @@ response directly).
    under its peer ID and the catalog name no service. A delegated credential
    grants publishing nothing. An egress destination's `served_by` is its
    publish grant, minted with the destination.
+9. IdP-attested posture and provenance are structurally isolated from
+   node-declared metadata. Verified JWT claims selected by `PolicyConfig`
+   (`PolicyBinding.claims`, including `"iss"`, and `PolicyConfig.attested_claims`,
+   bounded to 16 distinct claim paths and 16 values per claim) are minted as
+   Block 0 `claim(k, v)` facts on both Member and Delegated Session Biscuits,
+   distinct from node-declared `label(k, v)` facts so enrolling nodes can never
+   spoof IdP posture even when `PolicyRole.allowed_labels` contains `"*"`.
+   Claims are re-attested from fresh JWTs on `/refresh`, forwarded as
+   `mesh_claims` (alongside `mesh_labels`) in outbound `/sts/token` JWTs, and
+   enforced across `PolicyBinding.claims` and node `attenuation` (standard
+   Datalog `rules`/`checks`/`policies` over `claim()` plus `require_task_scope`
+   and `max_task_ttl`). Every PEP—including Envoy `ext_authz` and `ext_proc`—strips
+   caller-supplied `X-Mesh-*` and `X-Peer-Id` headers and stamps verified
+   `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Claims`, `X-Mesh-Labels`,
+   `X-Mesh-Actor-Node`, `X-Mesh-Origin`, and `X-Mesh-Task`.

@@ -2098,11 +2098,17 @@ func (n *AgentMeshNode) startKeyPruning(ctx context.Context, gracePeriod time.Du
 			case <-ticker.C:
 				logger.Info("[KeyPruning] Pruning expired keys...")
 				n.keysMu.Lock()
-				pruned := pruneTrustedKeys(n.trustedKeys, time.Now(), gracePeriod, n.signedOwnIdentity)
-				changed := len(pruned) != len(n.trustedKeys)
+				before := n.trustedKeys
+				pruned := pruneTrustedKeys(before, time.Now(), gracePeriod, n.signedOwnIdentity)
+				changed := len(pruned) != len(before)
 				n.trustedKeys = pruned
 				snapshot := append([]TrustedKey(nil), pruned...)
 				n.keysMu.Unlock()
+				for _, tk := range before {
+					if !containsTrustedKey(pruned, tk.Key) {
+						logger.Infow("[KeyPruning] dropped control plane key", "key", fmt.Sprintf("%x", tk.Key), "last_vouched", tk.ReceivedAt.UTC().Format(time.RFC3339), "grace_period", gracePeriod.String())
+					}
+				}
 				if changed {
 					n.persistTrustedKeys(snapshot)
 				}
@@ -2767,6 +2773,7 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 				}
 			}
 			r.Header.Set(api.HeaderPeerID, remotePeer.String())
+			r.Header.Set(api.HeaderMeshOrigin, api.MeshOriginRemote)
 			if claims, cErr := n.VerifyLocalBiscuit(biscuitBytes); cErr == nil && claims != nil {
 				if p := claims.Principal(); p != "" {
 					r.Header.Set(api.HeaderMeshPrincipal, p)
@@ -2774,6 +2781,20 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 				if len(claims.Roles) > 0 {
 					r.Header.Set(api.HeaderMeshRoles, strings.Join(claims.Roles, ","))
 				}
+				if formattedClaims := api.FormatClaims(claims.Claims); formattedClaims != "" {
+					r.Header.Set(api.HeaderMeshClaims, formattedClaims)
+				}
+				if formattedLabels := api.FormatLabels(claims.Labels); formattedLabels != "" {
+					r.Header.Set(api.HeaderMeshLabels, formattedLabels)
+				}
+				actorNode := claims.ActorNodePeerID
+				if actorNode == "" {
+					actorNode = claims.NodePeerID
+				}
+				if actorNode == "" {
+					actorNode = remotePeer.String()
+				}
+				r.Header.Set(api.HeaderMeshActorNode, actorNode)
 				if t := claims.InnermostTaskName(); t != "" {
 					r.Header.Set(api.HeaderMeshTask, t)
 				}

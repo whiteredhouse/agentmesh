@@ -35,8 +35,8 @@ replica count.
 |---|---|---|
 | `--control-plane` | `http://127.0.0.1:8080` | Control plane URL. `https://` is required unless the host is loopback. |
 | `--insecure-control-plane` | `false` | Accept plaintext `http://` to a non-loopback host, such as an in-cluster Service. |
-| `--listen` | `/ip4/0.0.0.0/tcp/5001`, `/ip6/::/tcp/5001` | libp2p listen addresses. Repeatable. Add `/ip4/0.0.0.0/udp/5001/quic-v1` for QUIC. |
-| `--external-addr` | none | Addresses to announce instead of the detected ones, such as `/dnsaddr/bootstrap.example.com` or `/ip4/<public-ip>/tcp/5001`. Repeatable. |
+| `--listen` | `/ip4/0.0.0.0/tcp/5001`, `/ip6/::/tcp/5001` | libp2p listen addresses. Repeatable. Add `/ip4/0.0.0.0/udp/5001/quic-v1` for QUIC, and `/ip4/0.0.0.0/udp/5001/quic-v1/webtransport` for WebTransport on the same port. |
+| `--external-addr` | none | Addresses to announce instead of the detected ones, such as `/dnsaddr/bootstrap.example.com` or `/ip4/<public-ip>/tcp/5001`. Repeatable. If the router also listens on `/webtransport`, it announces a `/webtransport` address for each external QUIC address, given here or found under its peer ID in a `/dnsaddr`. A `/dnsaddr` record that names another `/dnsaddr` is not followed. The external QUIC address must reach the port of the `/webtransport` listener. The router adds the certhash, because it changes and cannot be configured. |
 | `--keys-path` | `router.key` | The router's private key. It fixes the peer ID across restarts and belongs on persistent storage. |
 | `--control-plane-sync-interval` | `5m` | How often the router's one pass over the control plane runs: it renews the lease, re-reads `/info`, `/keys` and `/policies`, and refreshes its own credential when it nears expiry. A mesh event runs a pass at once. Must be well below the control plane's `--lease-duration` and `--key-grace-period`. |
 | `--allow-loopback` | `false` | Announce and accept loopback and link-local addresses. For a router and nodes on one host. |
@@ -88,13 +88,20 @@ replica count.
    (the role's `allowed_publish`), checked against the credential the
    handshake presented and the mesh policy the router synced, so a grant
    added to a role reaches the directory at the next pass; a record for
-   anything else is refused. A record
+   anything else is refused. A record carries at most 32 addresses, and an
+   address is at most 1024 bytes with its peer ID; the router refuses a
+   record above either bound. A record
    lives for the mesh's record TTL after its last announcement,
    and an announcement replaces the addresses of the one before; a member
    that stops a service or leaves withdraws its records, and the router
    withdraws them from the same routers. A member asks for providers of
    a key or for a peer; the router answers from its own records and from
-   the routers closest to the key, asked at once. A member keeps no DHT
+   the routers closest to the key, asked at once. An answer carries at
+   most 100 providers in at most 64 KiB, the frame that every reader of
+   the protocol accepts. When the records do not fit, the router keeps
+   each record that is at most an even share of the frame, gives the room
+   that is left to the larger records, the smallest first, and logs and
+   counts the records it leaves out. A member keeps no DHT
    and asks only the routers it holds. It connects to another router only
    to reach a peer behind that router.
 6. Refreshes its own credential before it expires, like a node, at the
@@ -155,6 +162,7 @@ The metrics address exposes, next to the Go runtime metrics:
 | `agentmesh_router_directory_requests_total{op,result}`, `agentmesh_router_directory_request_seconds{op}` | Directory requests served, by operation (`provide`, `withdraw`, `find_providers`, `find_peer`; `place` is a record or withdrawal another router put here, `lookup` a find another router ran here) and result (`ok`, `empty`, `invalid`, `denied` for a record naming a service the member's credential does not grant serving, `error`), with the time each took. |
 | `agentmesh_router_directory_records` | Directory records this router holds: its own members' and the copies placed on it. |
 | `agentmesh_router_directory_records_expired_total` | Records dropped because their provider stopped announcing them for the mesh's record TTL. |
+| `agentmesh_router_directory_records_omitted_total` | Provider records left out of an answer that did not fit the 64 KiB frame, the largest first. The router logs their peer IDs. A steady rate is a key with more providers than one answer carries, or a provider with very large records. |
 | `agentmesh_router_directory_placements_total{result}` | Copies of a member's record, or of its withdrawal, this router placed on the routers closest to the key. |
 | `agentmesh_router_directory_lookups_total{result}` | Peer routers asked during a lookup; `error` is one that did not answer in time and was left out of the answer. |
 | `agentmesh_router_auth_handshakes_total{result}`, `agentmesh_router_lease_renewals_total{result}` | Handshakes and lease renewals by outcome. |
