@@ -237,9 +237,19 @@ egress:
 	}
 	pepCfg := writeNodeConfig(t, pepDir, nil, svcDecl{Type: "mcp", Name: "github", TargetURL: mcpBackend.URL})
 	pepToken := "test-token"
+	// The ext_proc gateway below reaches the pep node over its Unix socket:
+	// the node returns the upstream credential only there or to a verified
+	// client certificate. t.TempDir is too long for a socket path.
+	socketDir, err := os.MkdirTemp("", "agentmesh-sts-")
+	if err != nil {
+		t.Fatalf("create short socket directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	pepSocket := filepath.Join(socketDir, "pep.sock")
 	pep := launchNode(t, nodeBin, os.Environ(), pepDir, "run",
 		"--control-plane", controlPlane,
 		"--data-dir", pepDir,
+		"--socket-path", pepSocket,
 		"--api-token-path", tokenPath(t, pepToken),
 		"--jwt", mintToken(map[string]any{"sub": "pep-user", "roles": []string{api.RoleNode}}),
 		"--listen", "/ip4/127.0.0.1/udp/0/quic-v1",
@@ -609,14 +619,14 @@ egress:
 			t.Fatalf("GET /repos/acme/private/secret with taskBiscuit: %d, want 403", got)
 		}
 
-		// 5. Outbound Border STS JWT Minting at the PEP node for egress://api.github.com:
+		// 5. Outbound Border STS JWT Minting at the PEP node for egress://api.github.com.
+		//    The request names no audience: the control plane takes it from the egress policy.
 		stsForm := url.Values{}
 		stsForm.Set("grant_type", api.GrantTypeTokenExchange)
 		stsForm.Set("subject_token", taskBiscuit)
 		stsForm.Set("subject_token_type", api.TokenTypeBiscuit)
 		stsForm.Set("requested_token_type", api.TokenTypeJWT)
 		stsForm.Add("resource", "egress://api.github.com")
-		stsForm.Set("audience", "https://sts.googleapis.com")
 		stsResp, err := client.PostForm("http://"+pepAPI+"/oauth/token", stsForm)
 		if err != nil {
 			t.Fatalf("POST /oauth/token (border JWT): %v", err)
@@ -624,8 +634,21 @@ egress:
 		var stsData map[string]any
 		_ = json.NewDecoder(stsResp.Body).Decode(&stsData)
 		_ = stsResp.Body.Close()
+		// The TCP listener does not authenticate the caller as the gateway,
+		// and a border JWT is a bearer credential for the destination.
+		if stsResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("border JWT over plain TCP: status = %d, want 403: %v", stsResp.StatusCode, stsData)
+		}
+		// The same request over the Unix socket of the PEP node returns it.
+		stsResp, err = identityEvidenceSocketClient(pepSocket).PostForm("http://localhost/oauth/token", stsForm)
+		if err != nil {
+			t.Fatalf("POST /oauth/token over the Unix socket (border JWT): %v", err)
+		}
+		stsData = nil
+		_ = json.NewDecoder(stsResp.Body).Decode(&stsData)
+		_ = stsResp.Body.Close()
 		if stsResp.StatusCode != http.StatusOK {
-			t.Fatalf("border JWT status = %d, want 200: %v", stsResp.StatusCode, stsData)
+			t.Fatalf("border JWT over the Unix socket: status = %d, want 200: %v", stsResp.StatusCode, stsData)
 		}
 		borderJWT, _ := stsData["access_token"].(string)
 		if strings.Count(borderJWT, ".") != 2 {
@@ -656,7 +679,7 @@ egress:
 	})
 
 	t.Run("Gateway ext_proc over h2c datapath on live agentmesh-node (egress credential injection and MCP tools/call across mesh)", func(t *testing.T) {
-		cc, err := grpc.NewClient("passthrough:///"+pepAPI, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		cc, err := grpc.NewClient("unix:"+pepSocket, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			t.Fatalf("grpc.NewClient: %v", err)
 		}
@@ -665,7 +688,7 @@ egress:
 		mcpBackendCalls.Store(0)
 
 		// Envoy-compatible Gateway proxy that runs the ExternalProcessor/Process gRPC stream
-		// against pepAPI (including ModeOverride BUFFERED body inspection and HeaderMutation)
+		// against the pep node's Unix socket (including ModeOverride BUFFERED body inspection and HeaderMutation)
 		// before forwarding to the target backend or mesh dataplane.
 		gatewayProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var bodyBytes []byte

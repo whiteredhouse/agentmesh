@@ -16,11 +16,11 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -326,6 +326,11 @@ func (m *MCPService) HandleStreamPassThrough(s network.Stream, reqCtx RequestCon
 			}
 			if req, ok := msg.(*jsonrpc.Request); ok && len(reqCtx.TaskRules) > 0 {
 				if errResp := m.authorizeMCPRequest(req, reqCtx); errResp != nil {
+					// JSON-RPC forbids an answer to a message with no id.
+					// The node drops it: authorizeMCPRequest logged why.
+					if !req.IsCall() {
+						continue
+					}
 					if werr := clientConn.Write(ctx, errResp); werr != nil {
 						logger.Debugf("[MCPService] %s: failed to write TAR rejection: %v", m.info.Name, werr)
 						clientErrc <- werr
@@ -358,39 +363,64 @@ func (m *MCPService) HandleStreamPassThrough(s network.Stream, reqCtx RequestCon
 	}
 }
 
+// taskDenied answers a request the caller's task does not allow, with
+// api.JSONRPCCodeUnauthorized. A calling model sees only the message (the MCP
+// go-sdk builds its error from it), so the message says what was refused, that
+// nothing reached the service, and that the same call is refused again.
+func taskDenied(id jsonrpc.ID, what string, err error) *jsonrpc.Response {
+	return &jsonrpc.Response{ID: id, Error: &jsonrpc.Error{
+		Code:    api.JSONRPCCodeUnauthorized,
+		Message: fmt.Sprintf("task authorization denied %s: %v. The task this call runs under does not allow it, so it was not sent to the service; the same call under this task is denied again", what, err),
+	}}
+}
+
 // authorizeMCPRequest evaluates reqCtx.TaskRules against an inbound JSON-RPC
 // request on an MCP stream. Returns a JSON-RPC error response when denied, or
 // nil when allowed.
+//
+// A message with no id is allowed only when its method is a notification.
+// JSON-RPC forbids an answer to a message with no id, so the caller must not
+// send the response for a denied one.
 func (m *MCPService) authorizeMCPRequest(req *jsonrpc.Request, reqCtx RequestContext) *jsonrpc.Response {
-	if !req.IsCall() {
-		return nil
-	}
 	svcName := m.info.GetName()
-	switch req.Method {
-	case "initialize", "ping", "tools/list":
+	if !req.IsCall() {
+		// The official MCP SDK servers do not run a tools/call that has no
+		// id. A backend on a generic JSON-RPC library can, because JSON-RPC
+		// lets a server process a notification, and it would run the
+		// request with no task check.
+		if strings.HasPrefix(req.Method, "notifications/") {
+			return nil
+		}
+		err := errors.New("only a notifications/ method may have no id")
+		logger.Warnf("[MCPService] %s: TAR dropped %q with no id from %s: %v", svcName, req.Method, reqCtx.PeerID, err)
+		return taskDenied(req.ID, req.Method+" with no id", err)
+	}
+	switch {
+	case api.MCPSessionMethod(req.Method):
 		if err := api.EvaluateTaskRules(reqCtx.TaskRules, api.TaskRequestContext{
 			ServiceType:        "mcp",
 			ServiceName:        svcName,
 			AllowMCPStreamInit: true,
 		}, time.Now()); err != nil {
 			logger.Warnf("[MCPService] %s: TAR denied %s from %s: %v", svcName, req.Method, reqCtx.PeerID, err)
-			return &jsonrpc.Response{ID: req.ID, Error: &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: fmt.Sprintf("task authorization denied %s: %v", req.Method, err)}}
+			return taskDenied(req.ID, req.Method, err)
 		}
 		return nil
-	case "tools/call":
-		var params struct {
-			Name string `json:"name"`
-		}
-		if len(req.Params) == 0 || json.Unmarshal(req.Params, &params) != nil || params.Name == "" {
-			return &jsonrpc.Response{ID: req.ID, Error: &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "tools/call requires a non-empty tool name"}}
+	case req.Method == "tools/call":
+		// The params go to the backend as the same bytes: the tool checked
+		// here must be the one tool they name to every parser.
+		name, err := api.MCPToolCallName(req.Params)
+		if err != nil {
+			logger.Warnf("[MCPService] %s: refused tools/call from %s that does not name one tool: %v", svcName, reqCtx.PeerID, err)
+			return &jsonrpc.Response{ID: req.ID, Error: &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "tools/call must name one tool: " + err.Error()}}
 		}
 		if err := api.EvaluateTaskRules(reqCtx.TaskRules, api.TaskRequestContext{
 			ServiceType: "mcp",
 			ServiceName: svcName,
-			MCPTool:     params.Name,
+			MCPTool:     name,
 		}, time.Now()); err != nil {
-			logger.Warnf("[MCPService] %s: TAR denied tools/call %q from %s: %v", svcName, params.Name, reqCtx.PeerID, err)
-			return &jsonrpc.Response{ID: req.ID, Error: &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: fmt.Sprintf("task authorization denied tool %q: %v", params.Name, err)}}
+			logger.Warnf("[MCPService] %s: TAR denied tools/call %q from %s: %v", svcName, name, reqCtx.PeerID, err)
+			return taskDenied(req.ID, fmt.Sprintf("tool %q", name), err)
 		}
 		return nil
 	default:
@@ -399,7 +429,7 @@ func (m *MCPService) authorizeMCPRequest(req *jsonrpc.Request, reqCtx RequestCon
 			ServiceName: svcName,
 		}, time.Now()); err != nil {
 			logger.Warnf("[MCPService] %s: TAR denied %s from %s: %v", svcName, req.Method, reqCtx.PeerID, err)
-			return &jsonrpc.Response{ID: req.ID, Error: &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: fmt.Sprintf("task authorization denied %s: %v", req.Method, err)}}
+			return taskDenied(req.ID, req.Method, err)
 		}
 		return nil
 	}

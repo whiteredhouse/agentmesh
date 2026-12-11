@@ -456,6 +456,94 @@ test("a member on one router reaches a member on another", async () => {
   }
 });
 
+test("a peer no path reaches is reported with the reason each path failed", async () => {
+  // The member holds two routers, as by default, and neither relays to the
+  // offline peer. The directory then lists only an address this member has
+  // no transport for, and a third listed router refuses the member. Each
+  // reason must reach the caller, not only the last one.
+  const offline = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB";
+  const routerB = await createLibp2p({
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify(), relay: circuitRelayServer() },
+  });
+  const strict = await createLibp2p({
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify() },
+  });
+  const directory = (stream: Parameters<Parameters<Libp2p["handle"]>[1]>[0]) => {
+    void (async () => {
+      const lp = lpStream(stream, { maxDataLength: 64 * 1024 });
+      const req = fromBinary(DirectoryRequestSchema, (await lp.read()).subarray());
+      const resp = create(DirectoryResponseSchema, {});
+      if (req.request.case === "findPeer") {
+        resp.peer = create(PeerRecordSchema, { peerId: offline, addrs: [`/ip4/127.0.0.1/udp/9/quic-v1/p2p/${offline}`] });
+      }
+      await lp.write(toBinary(DirectoryResponseSchema, resp));
+      await stream.close();
+    })();
+  };
+  try {
+    const routerBBiscuit = mint(routerB.peerId.toString(), ROLE_ROUTER);
+    await routerB.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => routerBBiscuit, trustedKeys: () => [cpKey] }));
+    const otherKey = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+    const other = new Uint8Array(Buffer.from(otherKey.getPublicKey().toString().replace(/^ed25519\//, ""), "hex"));
+    await strict.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => routerBiscuit, trustedKeys: () => [other] }));
+    await router.handle(DIRECTORY_PROTOCOL, directory);
+    await routerB.handle(DIRECTORY_PROTOCOL, directory);
+    const routerBAddr = (routerB.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+    const strictAddr = (strict.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+
+    const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr, routerBAddr, strictAddr]) });
+    const session = await mesh.join({ refreshLeadMs: 0, routerAddresses: [routerAddr, routerBAddr], reserveRelay: false });
+    try {
+      assert.equal(session.routers.length, 2);
+      await assert.rejects(session.connect(offline, AbortSignal.timeout(10_000)), (err: Error) => {
+        assert.match(err.message, new RegExp(`cannot reach ${offline}`));
+        assert.equal(err.message.match(/NO_RESERVATION/g)?.length, 2, `each held router's answer is kept: ${err.message}`);
+        assert.match(err.message, /no valid addresses/, "the directory path's failure is reported too");
+        assert.match(err.message, new RegExp(`${strictAddr}: admit: `), "the router that refused the member is reported too");
+        return true;
+      });
+    } finally {
+      await session.close();
+    }
+  } finally {
+    await router.unhandle(DIRECTORY_PROTOCOL);
+    await strict.stop();
+    await routerB.stop();
+  }
+});
+
+test("a directory that fails the lookup is reported with the relay's answer", async () => {
+  const offline = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB";
+  await router.handle(DIRECTORY_PROTOCOL, (stream) => {
+    void (async () => {
+      const lp = lpStream(stream, { maxDataLength: 64 * 1024 });
+      await lp.read();
+      await lp.write(toBinary(DirectoryResponseSchema, create(DirectoryResponseSchema, { error: "directory unavailable" })));
+      await stream.close();
+    })();
+  });
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
+  const session = await mesh.join({ refreshLeadMs: 0, routerAddresses: [routerAddr], reserveRelay: false });
+  try {
+    await assert.rejects(session.connect(offline, AbortSignal.timeout(10_000)), (err: Error) => {
+      assert.match(err.message, /NO_RESERVATION/);
+      assert.match(err.message, /directory lookup: .*directory unavailable/);
+      return true;
+    });
+  } finally {
+    await session.close();
+    await router.unhandle(DIRECTORY_PROTOCOL);
+  }
+});
+
 test("discovery asks a held router over the directory protocol and connects to no other", async () => {
   // A member keeps no DHT: a lookup is one request to a router it holds,
   // which answers from the routers' directory. A second listed router is
@@ -544,6 +632,78 @@ test("a member announces where it is reached under its peer key and withdraws it
     assert.deepEqual(requests, [], "a member with no relayed address announces nothing");
   } finally {
     await router.unhandle(DIRECTORY_PROTOCOL);
+  }
+});
+
+test("close waits for a pull in flight, so nothing saves the state after it", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "agentmesh-session-"));
+  const base = fakeControlPlane([routerAddr]);
+  let infoCalls = 0;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let pullStarted!: () => void;
+  const pulling = new Promise<void>((resolve) => (pullStarted = resolve));
+  // The first /info is join's own pull; the second is the session's, held until released.
+  const gated: typeof fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (new URL(new Request(input, init).url).pathname === "/info" && ++infoCalls === 2) {
+      pullStarted();
+      await released;
+    }
+    return base(input, init);
+  }) as typeof fetch;
+  try {
+    const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", stateDir, fetch: gated });
+    const session = await mesh.join({ refreshLeadMs: 0, reserveRelay: false, controlPlaneSyncIntervalMs: 10 });
+    await pulling;
+    let closed = false;
+    const closing = session.close().then(() => (closed = true));
+    await Promise.race([closing, new Promise((resolve) => setTimeout(resolve, 200))]);
+    assert.equal(closed, false, "close() returned while the pull it started was still going to save");
+    release();
+    await closing;
+
+    await AgentMesh.forget(stateDir);
+    await assert.rejects(AgentMesh.load({ stateDir }), /no identity/);
+  } finally {
+    release();
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("close waits for a credential refresh in flight, so nothing saves the state after it", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "agentmesh-session-"));
+  const base = fakeControlPlane([routerAddr]);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let refreshStarted!: () => void;
+  const refreshing = new Promise<void>((resolve) => (refreshStarted = resolve));
+  const gated: typeof fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const req = new Request(input, init);
+    if (req.method === "POST" && new URL(req.url).pathname === "/refresh") {
+      const { peerId } = fromBinary(TokenRefreshRequestSchema, new Uint8Array(await req.arrayBuffer()));
+      refreshStarted();
+      await released;
+      return proto(toBinary(TokenRefreshResponseSchema, create(TokenRefreshResponseSchema, { biscuitToken: mint(peerId, ROLE_NODE), expireTime: timestampFromMs(Date.now() + 7200_000) })));
+    }
+    return base(input, init);
+  }) as typeof fetch;
+  try {
+    const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", stateDir, fetch: gated });
+    // A lead longer than the credential's hour makes the first refresh due at once.
+    const session = await mesh.join({ refreshLeadMs: 2 * 3600_000, reserveRelay: false, controlPlaneSyncIntervalMs: 600_000 });
+    await refreshing;
+    let closed = false;
+    const closing = session.close().then(() => (closed = true));
+    await Promise.race([closing, new Promise((resolve) => setTimeout(resolve, 200))]);
+    assert.equal(closed, false, "close() returned while the refresh it started was still going to save");
+    release();
+    await closing;
+
+    await AgentMesh.forget(stateDir);
+    await assert.rejects(AgentMesh.load({ stateDir }), /no identity/);
+  } finally {
+    release();
+    await rm(stateDir, { recursive: true, force: true });
   }
 });
 

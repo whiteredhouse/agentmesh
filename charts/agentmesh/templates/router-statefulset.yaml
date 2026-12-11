@@ -148,6 +148,9 @@ spec:
         {{- else if .Values.router.hostPort }}
         - "--external-addr=/ip4/$(HOST_IP)/tcp/{{ .Values.router.hostPort }}"
         - "--external-addr=/ip4/$(HOST_IP)/udp/{{ .Values.router.hostPort }}/quic-v1"
+        {{- else if gt (int .Values.router.replicaCount) 1 }}
+        # No --external-addr: each router announces the addresses it listens on, which are its own pod IP (TCP and QUIC).
+        # The shared Service name would send a dial to whichever pod it likes ("peer id mismatch").
         {{- else }}
         - "--external-addr=/dns4/{{ include "agentmesh.fullname" . }}-router/tcp/{{ .Values.router.service.port }}"
         {{- end }}

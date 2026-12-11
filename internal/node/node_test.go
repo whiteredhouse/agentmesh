@@ -337,6 +337,7 @@ func TestPruneTrustedKeys(t *testing.T) {
 	stale := k(48 * time.Hour)
 	staler := k(72 * time.Hour)
 	fresh := k(time.Hour)
+	sameSync := k(48 * time.Hour)
 
 	tests := []struct {
 		name string
@@ -348,6 +349,7 @@ func TestPruneTrustedKeys(t *testing.T) {
 		{"newest of two stale keys survives", []TrustedKey{staler, stale}, []TrustedKey{stale}},
 		{"fresh keys all kept", []TrustedKey{fresh, k(2 * time.Hour)}, nil}, // want computed below
 		{"empty", nil, nil},
+		{"every key of the latest sync survives", []TrustedKey{stale, staler, sameSync}, []TrustedKey{stale, sameSync}},
 	}
 	tests[3].want = tests[3].in
 

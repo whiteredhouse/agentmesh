@@ -19,6 +19,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -26,6 +28,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -736,9 +740,8 @@ func TestExtAuthzHTTPAndGRPC(t *testing.T) {
 	narrowedB64 := base64.StdEncoding.EncodeToString(narrowed)
 
 	// 1. HTTP ext_authz allow: mcp://github + tool get_pr
-	reqAllow := httptest.NewRequest(http.MethodPost, "/ext_authz/mcp/github", nil)
+	reqAllow := httptest.NewRequest(http.MethodPost, "/ext_authz/mcp/github", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pr"}}`))
 	reqAllow.Header.Set("Authorization", "Bearer "+narrowedB64)
-	reqAllow.Header.Set(HeaderMeshMCPTool, "get_pr")
 	recAllow := httptest.NewRecorder()
 	handleExtAuthzHTTP(h.node, recAllow, reqAllow)
 	if recAllow.Code != http.StatusOK {
@@ -752,9 +755,8 @@ func TestExtAuthzHTTPAndGRPC(t *testing.T) {
 	}
 
 	// 2. HTTP ext_authz deny: mcp://github + tool merge_pr
-	reqDeny := httptest.NewRequest(http.MethodPost, "/ext_authz/mcp/github", nil)
+	reqDeny := httptest.NewRequest(http.MethodPost, "/ext_authz/mcp/github", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"merge_pr"}}`))
 	reqDeny.Header.Set("Authorization", "Bearer "+narrowedB64)
-	reqDeny.Header.Set(HeaderMeshMCPTool, "merge_pr")
 	recDeny := httptest.NewRecorder()
 	handleExtAuthzHTTP(h.node, recDeny, reqDeny)
 	if recDeny.Code != http.StatusForbidden {
@@ -780,31 +782,141 @@ func TestExtAuthzHTTPAndGRPC(t *testing.T) {
 		t.Fatalf("expected HTTP ext_authz 403 Forbidden for malformed X-Mesh-Target-Service, got %d: %s", recBadTarget.Code, recBadTarget.Body.String())
 	}
 
-	// 3. gRPC ext_authz Check (/envoy.service.auth.v3.Authorization/Check)
-	grpcResp, err := newNodeEnvoyGateway(h.node).Check(context.Background(), &authv3.CheckRequest{
-		Attributes: &authv3.AttributeContext{
-			Request: &authv3.AttributeContext_Request{
-				Http: &authv3.AttributeContext_HttpRequest{
-					Method: "POST",
-					Path:   "/mcp/github",
-					Headers: map[string]string{
-						"authorization":                    "Bearer " + narrowedB64,
-						strings.ToLower(HeaderMeshMCPTool): "get_pr",
+	// 3. gRPC ext_authz Check (/envoy.service.auth.v3.Authorization/Check). The tool is in the body,
+	// so a check with no body for a POST cannot name it: a credential with allowed_tools is refused.
+	// A GET opens a stream and carries no call, so it is decided for the service alone.
+	for _, tc := range []struct {
+		name, method, body string
+		wantCode           codes.Code
+	}{
+		{name: "POST with the allowed tool in the body", method: "POST", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pr"}}`, wantCode: codes.OK},
+		{name: "POST with no body", method: "POST", wantCode: codes.PermissionDenied},
+		{name: "GET with no body", method: "GET", wantCode: codes.OK},
+	} {
+		grpcResp, err := newNodeEnvoyGateway(h.node).Check(context.Background(), &authv3.CheckRequest{
+			Attributes: &authv3.AttributeContext{
+				Request: &authv3.AttributeContext_Request{
+					Http: &authv3.AttributeContext_HttpRequest{
+						Method: tc.method,
+						Path:   "/mcp/github",
+						Body:   tc.body,
+						Headers: map[string]string{
+							"authorization": "Bearer " + narrowedB64,
+						},
 					},
 				},
 			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Check: %v", err)
+		})
+		if err != nil {
+			t.Fatalf("%s: Check: %v", tc.name, err)
+		}
+		if got := codes.Code(grpcResp.GetStatus().GetCode()); got != tc.wantCode {
+			t.Fatalf("%s: gRPC CheckResponse status code %v, want %v", tc.name, got, tc.wantCode)
+		}
 	}
-	if grpcResp.GetStatus().GetCode() != int32(codes.OK) || grpcResp.GetOkResponse() == nil {
-		t.Fatalf("expected gRPC CheckResponse status.code == OK, got %+v", grpcResp)
+}
+
+// An application on the same host can reach the ext_authz routes. Only a
+// caller that the transport authenticates as the gateway gets the upstream
+// credential of an egress destination (GHSA-2g97-3v45-p9f4).
+func TestExtAuthzUpstreamCredentialNeedsTrustedTransport(t *testing.T) {
+	const secret = "ghp_secret_of_the_node"
+	secrets := t.TempDir()
+	if err := os.WriteFile(filepath.Join(secrets, "github-ro"), []byte(secret+"\n"), 0o600); err != nil {
+		t.Fatalf("write the credential file: %v", err)
+	}
+
+	plainTCP := func(r *http.Request) *http.Request { return r }
+	unixSocket := func(r *http.Request) *http.Request {
+		return r.WithContext(context.WithValue(r.Context(), localSocketContextKey{}, true))
+	}
+	tlsWith := func(state tls.ConnectionState) func(*http.Request) *http.Request {
+		return func(r *http.Request) *http.Request {
+			r.TLS = &state
+			return r
+		}
+	}
+	tlsNoClientCert := tlsWith(tls.ConnectionState{})
+	verifiedClientCert := tlsWith(tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{}}}})
+
+	tests := []struct {
+		name       string
+		credential string
+		target     string
+		tool       string
+		transport  func(*http.Request) *http.Request
+		wantStatus int
+		wantAuth   string
+	}{
+		{name: "plain TCP", credential: "github-ro", target: "egress://api.github.com", transport: plainTCP, wantStatus: http.StatusForbidden},
+		{name: "TLS without a client certificate", credential: "github-ro", target: "egress://api.github.com", transport: tlsNoClientCert, wantStatus: http.StatusForbidden},
+		{name: "Unix socket", credential: "github-ro", target: "egress://api.github.com", transport: unixSocket, wantStatus: http.StatusOK, wantAuth: "Bearer " + secret},
+		{name: "verified client certificate", credential: "github-ro", target: "egress://api.github.com", transport: verifiedClientCert, wantStatus: http.StatusOK, wantAuth: "Bearer " + secret},
+		{name: "plain TCP, destination without a credential", target: "egress://api.github.com", transport: plainTCP, wantStatus: http.StatusOK},
+		{name: "plain TCP, MCP service", credential: "github-ro", target: "mcp://github", tool: "get_pr", transport: plainTCP, wantStatus: http.StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSTSNodeHarness(t)
+			h.node.services = NewServiceRegistry(&fakeDHT{}, 0)
+			svc, err := newEgressServiceForNode(h.node, &api.EgressDestination{
+				Name:       "api.github.com",
+				TargetUrl:  "https://api.github.com",
+				Credential: tc.credential,
+			}, secrets)
+			if err != nil {
+				t.Fatalf("newEgressServiceForNode: %v", err)
+			}
+			t.Cleanup(func() { _ = svc.Teardown() })
+			if err := h.node.services.Register(context.Background(), svc); err != nil {
+				t.Fatalf("Register egress: %v", err)
+			}
+			task, err := identity.AttenuateBiscuit(h.nodeBiscuit, &api.TaskAuthorizationRule{
+				Name: "read-acme-repos",
+				Rules: []*api.TaskRule{
+					{
+						AllowedServices: []string{"egress://api.github.com"},
+						Operation:       &api.TaskOperation{AllowedMethods: []string{"GET"}, AllowedPaths: []string{"/repos/acme/*"}},
+					},
+					{
+						AllowedServices: []string{"mcp://github"},
+						Operation:       &api.TaskOperation{AllowedTools: []string{"get_pr"}},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("AttenuateBiscuit: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/ext_authz/repos/acme/x", nil)
+			if tc.tool != "" {
+				// The body names the tool of an MCP call.
+				body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tc.tool + `"}}`
+				req = httptest.NewRequest(http.MethodPost, "/ext_authz/repos/acme/x", strings.NewReader(body))
+			}
+			req.Header.Set(api.HeaderMeshTargetService, tc.target)
+			req.Header.Set(api.HeaderMeshBiscuit, base64.StdEncoding.EncodeToString(task))
+			rec := httptest.NewRecorder()
+			handleExtAuthzHTTP(h.node, rec, tc.transport(req))
+
+			if rec.Code != tc.wantStatus {
+				t.Errorf("status = %d, want %d (body %q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if got := rec.Header().Get("Authorization"); got != tc.wantAuth {
+				t.Errorf("Authorization in the answer = %q, want %q", got, tc.wantAuth)
+			}
+			if strings.Contains(rec.Body.String(), secret) {
+				t.Errorf("body %q carries the upstream credential", rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusForbidden && !strings.Contains(rec.Body.String(), "Unix socket") {
+				t.Errorf("body = %q, want it to name the Unix socket and the client certificate", rec.Body.String())
+			}
+		})
 	}
 }
 
 func TestInspectMCPHTTPRequestBody(t *testing.T) {
-	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp://github/get_pr"}}`
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pr"}}`
 	req := httptest.NewRequest(http.MethodPost, "/mcp/github", strings.NewReader(body))
 	tool, allowInit, err := inspectMCPHTTPRequestBody(req)
 	if err != nil {
@@ -915,6 +1027,58 @@ func TestCrossNodeBiscuitAndBannedPeerRejection(t *testing.T) {
 	}
 }
 
+// Datalog reads an expiration before 1970 as a far future date, so the Datalog
+// expiration check passes. The enforcement point must also check the
+// expiration in Go, or the Biscuit does not lapse (GHSA-qg99-6frq-2h5m).
+func TestVerifyBiscuitTokenRefusesExpirationBeforeEpoch(t *testing.T) {
+	h := newSTSNodeHarness(t)
+	reqCtx := RequestContext{PeerID: h.peerID, Protocol: string(api.MCPProtocolID), Target: "mcp://github", MCPTool: "get_pr", Local: true}
+
+	// A delegated Biscuit as the control plane mints it. The builder is used
+	// directly because the mint refuses an expiration before 1970.
+	build := func(t *testing.T, expiry time.Time) []byte {
+		t.Helper()
+		facts := []biscuit.Fact{
+			{Predicate: biscuit.Predicate{Name: api.FactExpiration, IDs: []biscuit.Term{biscuit.Date(expiry)}}},
+			{Predicate: biscuit.Predicate{Name: api.FactActorNode, IDs: []biscuit.Term{biscuit.String(h.peerID.String())}}},
+			{Predicate: biscuit.Predicate{Name: api.FactClientPeerID, IDs: []biscuit.Term{biscuit.String(h.peerID.String())}}},
+			{Predicate: biscuit.Predicate{Name: api.FactUser, IDs: []biscuit.Term{biscuit.String("alice")}}},
+		}
+		facts = append(facts, api.BuildServiceDatalogFacts([]string{"mcp://github"})...)
+		builder := biscuit.NewBuilder(h.cpPriv)
+		for _, f := range facts {
+			if err := builder.AddAuthorityFact(f); err != nil {
+				t.Fatalf("AddAuthorityFact(%s): %v", f, err)
+			}
+		}
+		token, err := builder.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		raw, err := token.Serialize()
+		if err != nil {
+			t.Fatalf("Serialize: %v", err)
+		}
+		return raw
+	}
+
+	for _, tc := range []struct {
+		name      string
+		expiry    time.Time
+		wantAdmit bool
+	}{
+		{name: "valid for five minutes", expiry: time.Now().Add(5 * time.Minute), wantAdmit: true},
+		{name: "before 1970", expiry: time.Date(1734, time.August, 16, 0, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := h.node.VerifyBiscuitToken(build(t, tc.expiry), reqCtx)
+			if (err == nil) != tc.wantAdmit {
+				t.Errorf("VerifyBiscuitToken(expiration %s) error = %v, want admitted = %v", tc.expiry.UTC().Format(time.RFC3339), err, tc.wantAdmit)
+			}
+		})
+	}
+}
+
 func TestExtAuthzMCPBodyInspection(t *testing.T) {
 	h := newSTSNodeHarness(t)
 	tar := &api.TaskAuthorizationRule{
@@ -930,7 +1094,7 @@ func TestExtAuthzMCPBodyInspection(t *testing.T) {
 	}
 	b64Biscuit := base64.StdEncoding.EncodeToString(taskBiscuit)
 
-	// 1. HTTP ext_authz with tools/call for disallowed tool "merge_pr" in JSON-RPC body (without X-Mesh-Mcp-Tool header) -> 403.
+	// 1. HTTP ext_authz with tools/call for disallowed tool "merge_pr" in JSON-RPC body -> 403.
 	disallowedBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"merge_pr"}}`
 	httpReq := httptest.NewRequest(http.MethodPost, "/ext_authz/mesh/mcp/github", strings.NewReader(disallowedBody))
 	httpReq.Header.Set("Authorization", "Bearer "+b64Biscuit)
@@ -948,5 +1112,113 @@ func TestExtAuthzMCPBodyInspection(t *testing.T) {
 	handleExtAuthzHTTP(h.node, httpRecOK, httpReqOK)
 	if httpRecOK.Code != http.StatusOK {
 		t.Fatalf("expected HTTP ext_authz to allow get_pr tool in body, got %d", httpRecOK.Code)
+	}
+
+	// 3. A client can set any request header. An X-Mesh-Mcp-Tool header that names the allowed tool
+	// does not replace the tool that the body calls ("merge_pr") -> 403.
+	httpReqHeader := httptest.NewRequest(http.MethodPost, "/ext_authz/mesh/mcp/github", strings.NewReader(disallowedBody))
+	httpReqHeader.Header.Set("Authorization", "Bearer "+b64Biscuit)
+	httpReqHeader.Header.Set("X-Mesh-Mcp-Tool", "get_pr")
+	httpRecHeader := httptest.NewRecorder()
+	handleExtAuthzHTTP(h.node, httpRecHeader, httpReqHeader)
+	if httpRecHeader.Code != http.StatusForbidden {
+		t.Fatalf("HTTP ext_authz with a body that calls merge_pr and a client header that names get_pr: got status %d, want 403", httpRecHeader.Code)
+	}
+}
+
+// A border JWT is a bearer credential for an egress destination: its holder
+// can exchange it at the cloud provider. The node returns it only on a
+// transport that authenticates the caller as the gateway. On any other
+// transport it does not ask the control plane for one.
+func TestNodeOAuthTokenBorderJWTNeedsTrustedTransport(t *testing.T) {
+	h := newSTSNodeHarness(t)
+	const borderJWT = "header.payload.signature"
+
+	var mints atomic.Int32
+	controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sts/token" {
+			http.NotFound(w, r)
+			return
+		}
+		mints.Add(1)
+		payload, err := proto.Marshal(&api.STSTokenResponse{Jwt: borderJWT, ExpireTime: timestamppb.New(time.Now().Add(5 * time.Minute))})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(controlPlane.Close)
+	if err := h.node.Store.SaveControlPlaneURL(controlPlane.URL); err != nil {
+		t.Fatalf("SaveControlPlaneURL: %v", err)
+	}
+
+	plainTCP := func(r *http.Request) *http.Request { return r }
+	unixSocket := func(r *http.Request) *http.Request {
+		return r.WithContext(context.WithValue(r.Context(), localSocketContextKey{}, true))
+	}
+	tlsWith := func(state tls.ConnectionState) func(*http.Request) *http.Request {
+		return func(r *http.Request) *http.Request {
+			r.TLS = &state
+			return r
+		}
+	}
+
+	tests := []struct {
+		name               string
+		transport          func(*http.Request) *http.Request
+		requestedTokenType string
+		wantStatus         int
+		wantIssued         string
+	}{
+		{name: "plain TCP", transport: plainTCP, requestedTokenType: api.TokenTypeJWT, wantStatus: http.StatusForbidden},
+		{name: "TLS without a client certificate", transport: tlsWith(tls.ConnectionState{}), requestedTokenType: api.TokenTypeJWT, wantStatus: http.StatusForbidden},
+		{name: "Unix socket", transport: unixSocket, requestedTokenType: api.TokenTypeJWT, wantStatus: http.StatusOK, wantIssued: api.TokenTypeJWT},
+		{name: "verified client certificate", transport: tlsWith(tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{}}}}), requestedTokenType: api.TokenTypeJWT, wantStatus: http.StatusOK, wantIssued: api.TokenTypeJWT},
+		{name: "plain TCP, the caller asks for a Biscuit", transport: plainTCP, wantStatus: http.StatusOK, wantIssued: api.TokenTypeBiscuit},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mintsBefore := mints.Load()
+			form := url.Values{}
+			form.Set("grant_type", api.GrantTypeTokenExchange)
+			form.Set("subject_token", base64.StdEncoding.EncodeToString(h.nodeBiscuit))
+			form.Set("subject_token_type", api.TokenTypeBiscuit)
+			form.Add("resource", "egress://api.github.com")
+			if tc.requestedTokenType != "" {
+				form.Set("requested_token_type", tc.requestedTokenType)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			rec := httptest.NewRecorder()
+			handleNodeOAuthToken(h.node, "secret-sidecar-token", rec, tc.transport(req))
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("response is not JSON: %s", rec.Body.String())
+			}
+			if tc.wantStatus != http.StatusOK {
+				if body["error"] != "access_denied" {
+					t.Errorf("error %v, want access_denied", body["error"])
+				}
+				if strings.Contains(rec.Body.String(), borderJWT) {
+					t.Errorf("the refusal carries the border JWT: %s", rec.Body.String())
+				}
+				if got := mints.Load() - mintsBefore; got != 0 {
+					t.Errorf("the node asked the control plane for %d border JWT(s), want 0", got)
+				}
+				return
+			}
+			if body["issued_token_type"] != tc.wantIssued {
+				t.Errorf("issued_token_type %v, want %s", body["issued_token_type"], tc.wantIssued)
+			}
+			if tc.wantIssued == api.TokenTypeJWT && body["access_token"] != borderJWT {
+				t.Errorf("access_token %v, want the border JWT of the control plane", body["access_token"])
+			}
+		})
 	}
 }

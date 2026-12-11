@@ -17,10 +17,22 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+)
+
+// JSON-RPC error codes AgentMesh itself returns on an MCP stream, as opposed
+// to errors from the MCP backend it forwards. JSON-RPC 2.0 reserves -32768 to
+// -32000 for the protocol, so these are outside that range.
+const (
+	// JSONRPCCodeUnauthorized answers a request the caller's credential does not
+	// authorize: the caller reached the provider and was identified, but the task
+	// in its biscuit does not allow this method or tool. The same request under
+	// the same task is denied again.
+	JSONRPCCodeUnauthorized = 1001
 )
 
 // DefaultMaxMCPBodyInspectBytes is the default maximum HTTP request body size
@@ -29,42 +41,120 @@ import (
 const DefaultMaxMCPBodyInspectBytes int64 = 4 << 20
 
 // InspectJSONRPCMCPBody inspects a JSON-RPC 2.0 request body for MCP methods
-// and extracts the bare tool name when present, or sets allowStreamInit for
-// session handshake, capability discovery, and protocol notification methods
-// that precede a tool call.
+// and extracts the tool name when present, or sets allowStreamInit for a
+// method that opens or keeps a session (MCPSessionMethod) and for the two
+// notifications that a client sends in a session.
+//
+// The backend receives the same bytes and reads them with its own parser, so
+// the method and the tool read here must be the ones every parser reads. A
+// body that is not one JSON object, or that states "method", "params" or the
+// tool "name" more than once (uniqueJSONMembers), names no tool and no
+// handshake method: a task rule with allowed_tools denies it.
+//
+// The tool name is the string of the body, unchanged. A name with spaces
+// around it, or with a "scheme://service/" prefix, is not the tool of
+// allowed_tools that it resembles: the backend receives the name as the body
+// states it, and the service of the prefix is not the service that was
+// checked.
 func InspectJSONRPCMCPBody(body []byte) (mcpTool string, allowStreamInit bool) {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return "", false
 	}
-	var rpc struct {
-		Method string          `json:"method"`
-		Params json.RawMessage `json:"params"`
-	}
-	if err := json.Unmarshal(body, &rpc); err != nil {
+	members, err := uniqueJSONMembers(body, "method", "params")
+	if err != nil {
 		return "", false
 	}
-	switch rpc.Method {
-	case "initialize", "notifications/initialized", "server/discover", "ping",
-		"tools/list", "resources/list", "prompts/list", "notifications/cancelled":
+	var method string
+	if err := json.Unmarshal(members["method"], &method); err != nil {
+		return "", false
+	}
+	switch {
+	case MCPSessionMethod(method), method == "notifications/initialized", method == "notifications/cancelled":
 		return "", true
-	case "tools/call":
-		var params struct {
-			Name string `json:"name"`
-		}
-		if err := json.Unmarshal(rpc.Params, &params); err != nil {
+	case method == "tools/call":
+		name, err := MCPToolCallName(members["params"])
+		if err != nil {
 			return "", false
 		}
-		rawTool := strings.TrimSpace(params.Name)
-		if rawTool == "" {
-			return "", false
-		}
-		if _, stripped, err := SplitToolName(rawTool); err == nil {
-			return stripped, false
-		}
-		return rawTool, false
+		return name, false
 	default:
 		return "", false
 	}
+}
+
+// MCPSessionMethod reports whether method is an MCP request that opens or
+// keeps a session and names no tool, resource or prompt of the service. A
+// task rule with allowed_tools allows these requests and a tools/call of a
+// tool that it lists, and denies every other request. allowed_tools grants
+// tools: it does not grant the lists of the resources or of the prompts.
+//
+// Every enforcement point takes the list from here, so a request that is
+// denied on a /mesh/mcp stream is denied on HTTP too.
+func MCPSessionMethod(method string) bool {
+	switch method {
+	case "initialize", "server/discover", "ping", "tools/list":
+		return true
+	}
+	return false
+}
+
+// MCPToolCallName returns the tool that the params of an MCP tools/call name.
+// It fails when params is not one JSON object with one "name" member that
+// holds a non-empty string (uniqueJSONMembers), so the tool an enforcement
+// point checks is the tool the backend runs.
+func MCPToolCallName(params []byte) (string, error) {
+	members, err := uniqueJSONMembers(params, "name")
+	if err != nil {
+		return "", fmt.Errorf("params: %w", err)
+	}
+	var name string
+	if err := json.Unmarshal(members["name"], &name); err != nil || name == "" {
+		return "", errors.New(`params: no "name" member with a non-empty string`)
+	}
+	return name, nil
+}
+
+// uniqueJSONMembers returns the values of the named members of the JSON
+// object doc. It fails when doc does not say the same thing to every JSON
+// parser: when it is not one valid JSON object and nothing else, when a named
+// member occurs more than once, and when a member differs from a name only in
+// letter case. A case-insensitive parser, encoding/json among them, reads
+// such a member as the named one and keeps the last; most others ignore it.
+func uniqueJSONMembers(doc []byte, names ...string) (map[string]json.RawMessage, error) {
+	// One value and nothing after it: the decoder below reads the first
+	// value of a stream and does not look at what follows it.
+	if !json.Valid(doc) {
+		return nil, errors.New("not one valid JSON value")
+	}
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	members := make(map[string]json.RawMessage, len(names))
+	for dec.More() {
+		tok, err := dec.Token()
+		key, isString := tok.(string)
+		if err != nil || !isString {
+			return nil, errors.New("not a JSON object")
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		for _, name := range names {
+			if !strings.EqualFold(key, name) {
+				continue
+			}
+			if key != name {
+				return nil, fmt.Errorf("member %q differs from %q only in letter case", key, name)
+			}
+			if _, seen := members[name]; seen {
+				return nil, fmt.Errorf("member %q occurs more than once", name)
+			}
+			members[name] = value
+		}
+	}
+	return members, nil
 }
 
 // InspectMCPHTTPRequestBody buffers and restores r.Body up to maxBytes

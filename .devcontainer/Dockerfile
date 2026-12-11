@@ -1,3 +1,3 @@
 # Toolchain for contributors: Go from the image, Node and Python for the
 # SDKs and Docker for `make lint` arrive as features in devcontainer.json.
-FROM mcr.microsoft.com/devcontainers/go:1.27-bookworm@sha256:dcd81a1635d65c211da280c5eb2edd55394c9b79dc77f287524c706ef1bf29ca
+FROM mcr.microsoft.com/devcontainers/go:1.27-bookworm@sha256:75a84cbeca74acadcebf7df05777c77d6ade353a26c0a3ce55fc4b13bdad69cd
