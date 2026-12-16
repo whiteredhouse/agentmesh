@@ -317,13 +317,62 @@ export function takeSignInReturn(search) {
   return code && state ? { code, state } : undefined;
 }
 
+function isLoopbackHost(hostname) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+}
+
+/**
+ * Returns false when the page is loaded from Android WebViewAssetLoader's
+ * synthetic virtual origin (appassets.androidplatform.net), which an external
+ * browser cannot resolve or redirect back to after an OIDC login.
+ * @param {string} appUrl
+ */
+export function canSignInFromOrigin(appUrl) {
+  if (typeof appUrl !== "string" || appUrl.trim() === "") return false;
+  try {
+    return new URL(appUrl).hostname.toLowerCase() !== "appassets.androidplatform.net";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true when rawUrl is an https: URL, or an http: loopback URL paired with
+ * an http: loopback control plane. Rejects inline credentials and non-HTTP schemes
+ * (such as javascript: or intent:) so OIDC discovery cannot downgrade or hijack navigation.
+ * @param {string} rawUrl
+ * @param {string} [serverUrl]
+ */
+export function isAllowedOidcUrl(rawUrl, serverUrl = "") {
+  if (typeof rawUrl !== "string" || rawUrl.trim() === "") return false;
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (url.username !== "" || url.password !== "") return false;
+  if (url.protocol === "https:") return true;
+  if (url.protocol !== "http:" || !isLoopbackHost(url.hostname)) return false;
+  if (!serverUrl) return false;
+  try {
+    const server = new URL(serverUrl);
+    return server.protocol === "http:" && isLoopbackHost(server.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The provider's sign-in page: the authorization code flow with PKCE, back to the page itself.
- * @param {{ authorizationEndpoint: string, clientId: string, audience: string }} provider
+ * @param {{ authorizationEndpoint: string, clientId: string, audience: string, server?: string }} provider
  * @param {string} appUrl the page's own address, which the provider must list as a redirect URI
  * @param {string} state @param {string} challenge
  */
 export function signInUrl(provider, appUrl, state, challenge) {
+  if (!isAllowedOidcUrl(provider.authorizationEndpoint, provider.server)) {
+    throw new Error("The sign-in provider's authorization endpoint must use https.");
+  }
   const url = new URL(provider.authorizationEndpoint);
   const params = { response_type: "code", client_id: provider.clientId, redirect_uri: appUrl, scope: "openid email profile", state, code_challenge: challenge, code_challenge_method: "S256" };
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
@@ -535,18 +584,19 @@ export function withPairedAgent(agents, agent) {
  * @param {Record<string, unknown>} input
  */
 export function agentCallTarget(tool, input) {
+  const args = input !== null && typeof input === "object" ? input : {};
   /** @param {unknown} value */
   const text = (value) => (typeof value === "string" ? value.trim() : "");
-  const peerId = text(input.peer_id);
+  const peerId = text(args.peer_id);
   const on = peerId === "" ? "" : `on ${peerId.length > 16 ? `${peerId.slice(0, 8)}…${peerId.slice(-4)}` : peerId}`;
   switch (tool) {
     case "call_remote_tool":
     case "describe_remote_tool":
-      return [text(input.tool_name), on].filter(Boolean).join(" ");
+      return [text(args.tool_name), on].filter(Boolean).join(" ");
     case "find_remote_tools":
-      return [text(input.tool_name) || text(input.service_name), on].filter(Boolean).join(" ");
+      return [text(args.tool_name) || text(args.service_name), on].filter(Boolean).join(" ");
     case "discover_remote_services":
-      return [text(input.type), text(input.name)].filter(Boolean).join(" ");
+      return [text(args.type), text(args.name)].filter(Boolean).join(" ");
     default:
       return "";
   }
@@ -567,3 +617,164 @@ export const NODE_SHORT_TITLE = {
   reconnecting: "Reconnecting",
   forgetting: "Unenrolling",
 };
+
+const ACP_SERVICE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ACP_PEER_RE = /^[A-Za-z0-9]{8,128}$/;
+
+/**
+ * Parses a remote ACP target: "<peer-id>/<service>", "acp://<service>", or "<service>".
+ * Rejects path traversal, query strings, whitespace and unknown schemes.
+ * @param {string} text
+ * @returns {{ peerId: string, service: string } | { error: string }}
+ */
+export function parseACPTarget(text) {
+  const trimmed = text.trim();
+  if (trimmed === "") return { error: "Enter a remote host as <peer-id>/<service> or acp://<service>." };
+  if (/\s|[?#\\]/.test(trimmed)) return { error: "The ACP host must not contain spaces, queries or fragments." };
+  if (/^acp:\/\//i.test(trimmed)) {
+    const service = trimmed.slice("acp://".length).replace(/^\/+|\/+$/g, "");
+    if (!ACP_SERVICE_RE.test(service) || service === "." || service === "..") {
+      return { error: `Invalid ACP service name "${service}".` };
+    }
+    return { peerId: "", service };
+  }
+  if (trimmed.includes("://")) {
+    return { error: "Use <peer-id>/<service> or acp://<service>." };
+  }
+  const slash = trimmed.indexOf("/");
+  if (slash < 0) {
+    if (!ACP_SERVICE_RE.test(trimmed) || trimmed === "." || trimmed === "..") {
+      return { error: `Invalid ACP service name "${trimmed}".` };
+    }
+    return { peerId: "", service: trimmed };
+  }
+  const peerId = trimmed.slice(0, slash);
+  const service = trimmed.slice(slash + 1);
+  if (!ACP_PEER_RE.test(peerId)) return { error: "The peer ID must contain letters and digits only." };
+  if (!ACP_SERVICE_RE.test(service) || service === "." || service === "..") {
+    return { error: `Invalid ACP service name "${service}".` };
+  }
+  return { peerId, service };
+}
+
+/**
+ * Reads an ACP deep link from the URL fragment:
+ * #server=<cp>&acp=<peer>/<service>[&session=<id>][&pair_code=<code>]
+ * All pairing fields stay in the fragment so they never reach an HTTP server.
+ * @param {string} hash
+ * @returns {{ peerId: string, service: string, sessionId: string, pairCode: string } | { error: string } | undefined}
+ */
+export function takeFragmentACP(hash) {
+  const params = new URLSearchParams(hash.replace(/^#/, ""));
+  const raw = params.get("acp")?.trim();
+  if (!raw) return undefined;
+  const target = parseACPTarget(raw);
+  if ("error" in target) return target;
+  return {
+    peerId: target.peerId,
+    service: target.service,
+    sessionId: params.get("session")?.trim() ?? "",
+    pairCode: params.get("pair_code")?.trim() ?? "",
+  };
+}
+
+export const SSE_MAX_BUFFER_CHARS = 4 * 1024 * 1024;
+
+/**
+ * Returns the in-memory deep-link pair code only when the active target
+ * (peerId, service) matches the target the code was issued for.
+ * @param {{ peerId: string, service: string, code: string } | undefined} scoped
+ * @param {string} peerId
+ * @param {string} service
+ * @returns {string}
+ */
+export function matchScopedPairCode(scoped, peerId, service) {
+  if (!scoped || !scoped.code || !service) return "";
+  if (scoped.service !== service) return "";
+  if (scoped.peerId !== "" && scoped.peerId !== peerId) return "";
+  return scoped.code;
+}
+
+/**
+ * Whether an ACP SSE stream should schedule a reconnect after a clean EOF.
+ * Exited sessions replay buffered events and close immediately; reconnecting
+ * them would spin against the host's SQLite store.
+ * @param {string} status
+ * @returns {boolean}
+ */
+export function shouldReconnectSSE(status) {
+  return status !== "exited";
+}
+
+/**
+ * Incremental Server-Sent Events parser for chunked Fetch streams.
+ * Normalizes CRLF, ignores comment lines (e.g. ": keepalive"), and leaves incomplete frames in rest.
+ * @param {string} buffer
+ * @returns {{ events: { id: number, data: string }[], rest: string }}
+ */
+export function parseSSEBuffer(buffer) {
+  // Hold back a trailing CR so a CRLF split across chunks is not turned into "\n\n".
+  const trailingCR = buffer.endsWith("\r");
+  const head = trailingCR ? buffer.slice(0, -1) : buffer;
+  const normalized = head.includes("\r") ? head.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : head;
+  /** @type {{ id: number, data: string }[]} */
+  const events = [];
+  let offset = 0;
+  let sep;
+  while ((sep = normalized.indexOf("\n\n", offset)) !== -1) {
+    const block = normalized.slice(offset, sep);
+    offset = sep + 2;
+    let id = 0;
+    /** @type {string[]} */
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (line === "" || line.startsWith(":")) continue;
+      if (line.startsWith("id:")) {
+        const parsed = Number.parseInt(line.slice(3).trim(), 10);
+        if (Number.isFinite(parsed) && parsed > 0) id = parsed;
+      } else if (line.startsWith("data:")) {
+        const value = line.slice(5);
+        dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+      }
+    }
+    if (dataLines.length > 0) {
+      events.push({ id, data: dataLines.join("\n") });
+    }
+  }
+  return { events, rest: normalized.slice(offset) + (trailingCR ? "\r" : "") };
+}
+
+/**
+ * Formats an ACP tool_call / tool_call_update / permission toolCall payload as plain text for textContent rendering.
+ * @param {Record<string, any> | undefined} update
+ * @returns {string}
+ */
+export function summarizeACPTool(update) {
+  if (!update || typeof update !== "object") return "";
+  /** @type {string[]} */
+  const pieces = [];
+  if (update.rawInput && typeof update.rawInput === "object" && Object.keys(update.rawInput).length > 0) {
+    pieces.push(JSON.stringify(update.rawInput, null, 2));
+  } else if (typeof update.rawInput === "string" && update.rawInput.trim() !== "") {
+    pieces.push(update.rawInput.trim());
+  }
+  if (Array.isArray(update.content)) {
+    for (const item of update.content) {
+      if (!item || typeof item !== "object") continue;
+      if (item.type === "diff") {
+        const oldText = typeof item.oldText === "string" ? item.oldText.slice(0, 200) : "";
+        const newText = typeof item.newText === "string" ? item.newText.slice(0, 200) : "";
+        pieces.push(`diff ${item.path || ""}\n- ${oldText}\n+ ${newText}`);
+      } else if (typeof item.content?.text === "string" && item.content.text !== "") {
+        pieces.push(item.content.text);
+      } else if (typeof item.text === "string" && item.text !== "") {
+        pieces.push(item.text);
+      }
+    }
+  }
+  if (update.rawOutput !== undefined && update.rawOutput !== null && update.rawOutput !== "") {
+    const out = typeof update.rawOutput === "string" ? update.rawOutput : JSON.stringify(update.rawOutput, null, 2);
+    if (out && !pieces.includes(out)) pieces.push(out);
+  }
+  return pieces.join("\n").slice(0, 1200);
+}

@@ -342,12 +342,25 @@ type Store interface {
 	// one transaction: a policy post is applied whole or not at all.
 	SavePolicyDocument(ctx context.Context, roles []*api.PolicyRole, bindings []*api.PolicyBinding, egress []*api.EgressDestination) error
 
-	// SavePolicyConfig replaces roles, bindings, egress destinations, and
-	// attested_claims in one transaction.
+	// SavePolicyConfig replaces roles, bindings, egress destinations,
+	// attested_claims, and optional gateway_policy in one transaction.
 	SavePolicyConfig(ctx context.Context, cfg *api.PolicyConfig) error
 
 	// GetAttestedClaims loads PolicyConfig.attested_claims in deterministic order.
 	GetAttestedClaims(ctx context.Context) ([]string, error)
+
+	// GetGatewayPolicy loads the optional mesh gateway policy, returning
+	// (nil, nil) when none is configured.
+	GetGatewayPolicy(ctx context.Context) (*api.GatewayPolicy, error)
+
+	// IsPolicySeeded reports whether a mesh policy has ever been seeded or saved
+	// in this database (including an explicit zero-role deny-all policy).
+	IsPolicySeeded(ctx context.Context) (bool, error)
+
+	// MarkPolicySeeded records in the database that a mesh policy has been
+	// seeded or initialized, preventing subsequent restarts from re-seeding
+	// default policies even when the local data directory is ephemeral.
+	MarkPolicySeeded(ctx context.Context) error
 
 	// SaveBootstrapToken persists a new bootstrap token.
 	SaveBootstrapToken(ctx context.Context, token *BootstrapToken) error
@@ -388,6 +401,22 @@ type Store interface {
 	// must still be pending: two admins acting on the same request cannot
 	// both succeed. ErrEnrollmentAlreadyResolved if it was not pending.
 	ResolveEnrollmentRequest(ctx context.Context, id string, status api.EnrollmentStatus, biscuit []byte, resolvedBy string) error
+
+	// ApproveEnrollmentRequest atomically resolves a pending enrollment
+	// request as APPROVED, verifies the peer is not banned (ErrNodeBanned),
+	// consumes one usage of tokenID (ErrBootstrapTokenUnusable), and upserts
+	// the enrolled node record inside a single transaction. Returns
+	// ErrNotFound if no request has id, or ErrEnrollmentAlreadyResolved if it
+	// was no longer pending.
+	ApproveEnrollmentRequest(ctx context.Context, id, tokenID string, now time.Time, node *EnrolledNode, resolvedBy string) error
+
+	// AutoApproveEnrollment atomically inserts an APPROVED enrollment request
+	// for req.PeerID, verifies the peer is not banned (ErrNodeBanned),
+	// consumes one usage of tokenID (ErrBootstrapTokenUnusable), and upserts
+	// the enrolled node record inside a single transaction. If a request for
+	// req.PeerID already exists, it spends no token usage, leaves nodes
+	// untouched, and returns (existing, false, nil).
+	AutoApproveEnrollment(ctx context.Context, req *EnrollmentRequest, tokenID string, now time.Time, node *EnrolledNode) (*EnrollmentRequest, bool, error)
 
 	// ListNodes retrieves the enrolled nodes the filter selects, newest
 	// enrollment first. Peer ID breaks ties, so pages neither skip nor repeat a row.

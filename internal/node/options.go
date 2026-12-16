@@ -161,6 +161,10 @@ type Options struct {
 	// plane assigns with egress destinations: one file per name, put there by
 	// the platform (a Secret volume, a vault agent). Zero uses DefaultSecretsDir.
 	SecretsDir string
+	// ManagedPolicy is the optional OS/MDM-managed policy loaded from disk.
+	// Its mandatory_egress_floor is enforced by the node's label gate across
+	// every mesh datapath.
+	ManagedPolicy *api.ManagedPolicy
 	// CatalogReportInterval specifies how often the node self-reports its
 	// locally registered services to the control plane (POST
 	// /nodes/catalog), so an admin can see mesh-wide service topology
@@ -182,6 +186,10 @@ type Options struct {
 	// URLs on non-loopback hosts for this node instance without mutating the
 	// process-wide flag.
 	AllowInsecureControlPlane bool
+	// CACertPath names a PEM CA certificate bundle used strictly to verify the
+	// mesh control plane HTTPS and router /wss TLS certificates (custom-only
+	// pool; does not apply to OIDC issuers or outbound egress).
+	CACertPath string
 	// DisableFatalExit suppresses process-terminating logger.Fatalf calls on
 	// router dropout when the node runs embedded inside a host Go application.
 	DisableFatalExit bool
@@ -299,7 +307,7 @@ func (o *Options) Validate() error {
 		return fmt.Errorf("RouterPrefer: %w", err)
 	}
 	// ed25519 verification panics on a wrong-size key, and this one comes
-	// from a flag or FFI config.
+	// from a flag or the store.
 	if len(o.ControlPlanePubKey) > 0 && len(o.ControlPlanePubKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("control plane public key must be %d bytes, got %d", ed25519.PublicKeySize, len(o.ControlPlanePubKey))
 	}

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"fmt"
 	"sync"
 	"time"
@@ -28,6 +29,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	libp2pwebrtc "github.com/libp2p/go-libp2p/p2p/transport/webrtc"
+	ws "github.com/libp2p/go-libp2p/p2p/transport/websocket"
+	libp2pwebtransport "github.com/libp2p/go-libp2p/p2p/transport/webtransport"
 	"github.com/libp2p/go-msgio"
 	"github.com/multiformats/go-multiaddr"
 	"google.golang.org/protobuf/proto"
@@ -77,7 +83,7 @@ func NewNopMeshAdapter() *NopMeshAdapter {
 }
 
 func (n *NopMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEvent_Type, peerID string, payload []byte) error {
-	logger.Debugf("[NopMeshAdapter] PublishEvent skipped (P2P disabled): type=%v, peerID=%s", eventType, peerID)
+	logger.Debugw("[NopMeshAdapter] PublishEvent skipped (P2P disabled)", "event", eventType.String(), "peer_id", peerID)
 	return nil
 }
 
@@ -143,19 +149,60 @@ const publisherCredentialTTL = time.Hour
 // is one query and at most a few dials per tick, so it is kept short.
 const DefaultMeshReconnectInterval = 30 * time.Second
 
+// MeshPublisherOption configures optional parameters of NewMeshPublisher.
+type MeshPublisherOption func(*meshPublisherConfig)
+
+type meshPublisherConfig struct {
+	tlsClientConfig *tls.Config
+}
+
+// WithMeshPublisherTLSClientConfig configures the TLS client configuration used
+// by the publisher's libp2p WebSocket transport when dialing WSS routers signed
+// by a private CA.
+func WithMeshPublisherTLSClientConfig(cfg *tls.Config) MeshPublisherOption {
+	return func(c *meshPublisherConfig) {
+		if cfg != nil {
+			c.tlsClientConfig = cfg.Clone()
+		}
+	}
+}
+
+func meshPublisherTransportOptions(tlsCfg *tls.Config) libp2p.Option {
+	if tlsCfg == nil {
+		return libp2p.DefaultTransports
+	}
+	return libp2p.ChainOptions(
+		libp2p.Transport(tcp.NewTCPTransport),
+		libp2p.Transport(libp2pquic.NewTransport),
+		libp2p.Transport(ws.New, ws.WithTLSClientConfig(tlsCfg.Clone())),
+		libp2p.Transport(libp2pwebtransport.New),
+		libp2p.Transport(libp2pwebrtc.New),
+	)
+}
+
 // NewMeshPublisher builds the control plane's own publish-only peer and
 // keeps it connected to every router holding a lease, re-checking the lease
 // table every reconnect. The lease table is all the control plane needs to
 // know about the mesh's shape, and it already has it. Close stops the loop
 // and the host.
-func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.Duration) (*P2PMeshAdapter, error) {
+func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.Duration, opts ...MeshPublisherOption) (*P2PMeshAdapter, error) {
 	if store == nil {
 		return nil, fmt.Errorf("store cannot be nil")
 	}
 	if reconnect <= 0 {
 		return nil, fmt.Errorf("reconnect interval must be positive, got %s", reconnect)
 	}
-	h, err := libp2p.New(libp2p.NoListenAddrs, libp2p.DisableRelay())
+	var cfg meshPublisherConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	h, err := libp2p.New(
+		libp2p.NoListenAddrs,
+		libp2p.DisableRelay(),
+		meshPublisherTransportOptions(cfg.tlsClientConfig),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("mesh publisher host: %w", err)
 	}
@@ -186,7 +233,7 @@ func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.D
 			delete(p.admittedUntil, c.RemotePeer())
 			p.admittedMu.Unlock()
 			if wasAdmitted {
-				logger.Infof("[Mesh] Disconnected from router %s", c.RemotePeer())
+				logger.Infow("[Mesh] Disconnected from router", "router_peer_id", c.RemotePeer().String())
 			}
 		},
 	})
@@ -202,7 +249,7 @@ func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.D
 		_ = topic.Close()
 		return h.Close()
 	}
-	logger.Infof("[Mesh] Publishing control plane events as %s", h.ID())
+	logger.Infow("[Mesh] Publishing control plane events", "peer_id", h.ID().String())
 	return p, nil
 }
 
@@ -233,13 +280,13 @@ func (p *P2PMeshAdapter) keepRoutersConnected(ctx context.Context, interval time
 func (p *P2PMeshAdapter) connectRouters(ctx context.Context) {
 	routers, err := p.store.GetActiveRouters(ctx)
 	if err != nil {
-		logger.Warnf("[Mesh] Cannot list routers to publish to: %v", err)
+		logger.Warnw("[Mesh] Cannot list routers to publish to", "error", err)
 		return
 	}
 	for _, r := range routers {
 		info, err := routerAddrInfo(r)
 		if err != nil {
-			logger.Warnf("[Mesh] Skipping router lease %q: %v", r.PeerID, err)
+			logger.Warnw("[Mesh] Skipping router lease", "router_peer_id", r.PeerID, "error", err)
 			continue
 		}
 		if p.host.Network().Connectedness(info.ID) != network.Connected {
@@ -247,10 +294,10 @@ func (p *P2PMeshAdapter) connectRouters(ctx context.Context) {
 			err = p.host.Connect(dialCtx, info)
 			cancel()
 			if err != nil {
-				logger.Warnf("[Mesh] Router %s unreachable for event publishing: %v", info.ID, err)
+				logger.Warnw("[Mesh] Router unreachable for event publishing", "router_peer_id", info.ID.String(), "error", err)
 				continue
 			}
-			logger.Infof("[Mesh] Connected to router %s", info.ID)
+			logger.Infow("[Mesh] Connected to router", "router_peer_id", info.ID.String())
 		}
 		p.admittedMu.Lock()
 		until, admitted := p.admittedUntil[info.ID]
@@ -259,7 +306,7 @@ func (p *P2PMeshAdapter) connectRouters(ctx context.Context) {
 			continue
 		}
 		if err := p.authenticate(ctx, info.ID); err != nil {
-			logger.Warnf("[Mesh] Router %s did not admit the publisher; it will close the connection: %v", info.ID, err)
+			logger.Warnw("[Mesh] Router did not admit the publisher; it will close the connection", "router_peer_id", info.ID.String(), "error", err)
 		}
 	}
 }
@@ -279,6 +326,10 @@ func (p *P2PMeshAdapter) authenticate(ctx context.Context, router peer.ID) error
 	if err != nil {
 		return fmt.Errorf("mint credential: %w", err)
 	}
+	wireBiscuit, err := identity.SealBiscuitForWire(biscuit)
+	if err != nil {
+		return fmt.Errorf("seal credential: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, RouterDialTimeout)
 	defer cancel()
 	s, err := p.host.NewStream(ctx, router, api.AuthProtocolID)
@@ -287,7 +338,7 @@ func (p *P2PMeshAdapter) authenticate(ctx context.Context, router peer.ID) error
 	}
 	defer func() { _ = s.Close() }()
 	_ = s.SetDeadline(time.Now().Add(RouterDialTimeout))
-	frame, err := proto.Marshal(&api.AuthFrame{Biscuit: biscuit})
+	frame, err := proto.Marshal(&api.AuthFrame{Biscuit: wireBiscuit})
 	if err != nil {
 		return err
 	}
@@ -310,7 +361,7 @@ func (p *P2PMeshAdapter) authenticate(ctx context.Context, router peer.ID) error
 	p.admittedMu.Lock()
 	p.admittedUntil[router] = expiry
 	p.admittedMu.Unlock()
-	logger.Infof("[Mesh] Router %s admitted the publisher", router)
+	logger.Infow("[Mesh] Router admitted the publisher", "router_peer_id", router.String())
 	return nil
 }
 
@@ -355,12 +406,14 @@ func (p *P2PMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEve
 	}
 
 	var canonical string
+	var targetPID peer.ID
 	// Events can have an empty peer ID.
 	if peerID != "" {
 		pID, err := peer.Decode(peerID)
 		if err != nil {
 			return fmt.Errorf("invalid peer ID %q: %w", peerID, err)
 		}
+		targetPID = pID
 		canonical = pID.String()
 	}
 
@@ -388,7 +441,18 @@ func (p *P2PMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEve
 		return fmt.Errorf("failed to publish mesh event to topic %s: %w", api.GossipEvents, err)
 	}
 
-	logger.Infof("[P2PMeshAdapter] Published MeshEvent %v to topic %s (peerID: %s)", eventType, api.GossipEvents, peerID)
+	// If a router we were connected to was banned, sever its publisher
+	// connection immediately so no subsequent events or credentials go to it.
+	if eventType == api.MeshEvent_BANNED && targetPID != "" && p.host != nil {
+		p.admittedMu.Lock()
+		delete(p.admittedUntil, targetPID)
+		p.admittedMu.Unlock()
+		if p.host.Network().Connectedness(targetPID) == network.Connected {
+			_ = p.host.Network().ClosePeer(targetPID)
+		}
+	}
+
+	logger.Infow("[P2PMeshAdapter] Published MeshEvent", "event", eventType.String(), "topic", api.GossipEvents, "peer_id", peerID)
 	return nil
 }
 

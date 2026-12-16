@@ -17,6 +17,7 @@ package controlplane
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -153,8 +154,27 @@ func TestEgressPolicyIsDistributedToServingNodes(t *testing.T) {
 		}
 		return enrolledMeshNode{token: out.BiscuitToken, priv: priv, peerID: pID.String()}
 	}
-	pepNode := enroll(t, "pep", nil)
+	pepNode := enroll(t, api.RoleNode, nil)
 	dc1Node := enroll(t, api.RoleNode, map[string]string{"site": "dc1"})
+
+	policyWithBinding := fmt.Sprintf(`{
+	  "roles": [
+	    {"name": "pep", "allowed_services": ["egress://api.github.com"], "allowed_targets": ["*"], "allowed_labels": ["*"]},
+	    {"name": "mesh:role:node", "allowed_services": ["egress://mam.internal.example.com"], "allowed_targets": ["*"], "allowed_labels": ["*"],
+	     "http": [{"service": "egress://mam.internal.example.com", "methods": ["GET"], "paths": ["/v2/public/*"]}]}
+	  ],
+	  "bindings": [
+	    {"role": "mesh:role:node", "members": ["mesh:system:authenticated"]},
+	    {"role": "pep", "members": ["node:%s"]}
+	  ],
+	  "egress": [
+	    {"name": "api.github.com", "credential": "github-eu", "served_by": ["pep"]},
+	    {"name": "mam.internal.example.com", "target_url": "http://mam.internal.example.com:8080", "served_by": ["site=dc1"]}
+	  ]
+	}`, pepNode.peerID)
+	if status, body := postPolicy(t, policyWithBinding); status != http.StatusOK {
+		t.Fatalf("POST /policies with pep binding: %d %s", status, body)
+	}
 
 	getMesh := func(t *testing.T, path string, node enrolledMeshNode, out proto.Message) {
 		t.Helper()
@@ -192,8 +212,9 @@ func TestEgressPolicyIsDistributedToServingNodes(t *testing.T) {
 	for _, want := range []string{
 		`granted_service_exact("egress", "api.github.com") <- role("pep")`,
 		`granted_service_exact("egress", "mam.internal.example.com") <- label("site", "dc1")`,
-		`http_granted_service_exact("egress", "mam.internal.example.com") <- role("mesh:role:node")`,
-		`granted_method("egress", "mam.internal.example.com", ["GET"]) <- role("mesh:role:node")`,
+		`role_http_method_ok("mesh:role:node", "egress", "mam.internal.example.com") <- role("mesh:role:node"), method($m), ["GET"].contains($m)`,
+		`role_http_path_ok("mesh:role:node", "egress", "mam.internal.example.com") <- role("mesh:role:node"), path($p), $p.starts_with("/v2/public/")`,
+		`granted_service_exact("egress", "mam.internal.example.com") <- role("mesh:role:node"), service("egress", "mam.internal.example.com"), role_http_method_ok("mesh:role:node", "egress", "mam.internal.example.com"), role_http_path_ok("mesh:role:node", "egress", "mam.internal.example.com")`,
 	} {
 		if !slices.Contains(rules.DatalogRules, want) {
 			t.Errorf("datalog_rules lack %q:\n%s", want, strings.Join(rules.DatalogRules, "\n"))

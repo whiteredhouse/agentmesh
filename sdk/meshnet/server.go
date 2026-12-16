@@ -115,6 +115,10 @@ type Server struct {
 	// loopback/private peer multiaddrs during local development and integration tests.
 	AllowInsecure bool
 
+	// CACertPath names a PEM CA certificate bundle used strictly to verify the
+	// mesh control plane HTTPS and router /wss TLS certificates (custom-only pool).
+	CACertPath string
+
 	// Registerer, when non-nil, registers per-Server state gauges and refusal
 	// counters wrapped with peer_id="<id>" so multiple Servers can share one
 	// Prometheus registry without colliding. Collectors are unregistered on
@@ -139,6 +143,7 @@ type Server struct {
 	started     bool
 	closed      bool
 	runCancel   context.CancelFunc
+	renewalWG   sync.WaitGroup
 
 	privKey        crypto.PrivKey
 	peerID         peer.ID
@@ -155,6 +160,9 @@ type Server struct {
 	doneInitOnce     sync.Once
 	doneCloseOnce    sync.Once
 	doneCh           chan struct{}
+	lapseCh          chan error
+	lapseStop        chan struct{}
+	lapseStopOnce    sync.Once
 	errMu            sync.RWMutex
 	lapseErr         error
 	credentialLapsed atomic.Bool
@@ -174,6 +182,7 @@ type Server struct {
 // after Up may list one router before reaching Server.Routers.
 type Status struct {
 	PeerID           string
+	Principal        string
 	ControlPlaneURL  string
 	AttachedRouters  []string
 	IngressURLs      []string
@@ -226,8 +235,18 @@ func (s *Server) handleCredentialLapse(peerID peer.ID, err error) {
 		"peer_id", peerID.String(),
 		"error", err,
 	)
-	if s.OnCredentialLapse != nil {
-		s.OnCredentialLapse(wrapped)
+	if cb := s.OnCredentialLapse; cb != nil {
+		// Dispatch via the serialized lapse worker when running so callbacks
+		// execute in FIFO order without concurrency and can safely call s.Close()
+		// without deadlocking on s.renewalWG.Wait().
+		if s.lapseCh != nil && s.lapseStop != nil {
+			select {
+			case <-s.lapseStop:
+			case s.lapseCh <- wrapped:
+			}
+		} else {
+			go cb(wrapped)
+		}
 	}
 }
 
@@ -369,6 +388,27 @@ func (s *Server) Up(ctx context.Context) (*Status, error) {
 	if err := s.syncStateDir(s.store); err != nil {
 		s.log().Warn("failed to sync state directory after startup", "error", err)
 	}
+	if cb := s.OnCredentialLapse; cb != nil {
+		lapseCh := make(chan error, 4)
+		lapseStop := make(chan struct{})
+		s.lapseCh = lapseCh
+		s.lapseStop = lapseStop
+		go func() {
+			for {
+				select {
+				case err := <-lapseCh:
+					select {
+					case <-lapseStop:
+						return
+					default:
+					}
+					cb(err)
+				case <-lapseStop:
+					return
+				}
+			}
+		}()
+	}
 	s.startRenewalLoop(runCtx, s.node, s.store, s.peerID, s.cpURL)
 	s.runCancel = runCancel
 	s.started = true
@@ -396,6 +436,7 @@ func (s *Server) statusLocked() Status {
 
 	var routerStrs []string
 	var ingressURLs []string
+	var principal string
 	if s.node != nil && !s.closed {
 		if s.node.Host != nil {
 			routers := s.node.AttachedRouterIDs()
@@ -406,10 +447,16 @@ func (s *Server) statusLocked() Status {
 			sort.Strings(routerStrs)
 		}
 		ingressURLs = s.node.RouterIngressURLs()
+		if raw := s.node.GetIdentity(); len(raw) > 0 {
+			if claims, err := s.node.VerifyLocalBiscuit(raw); err == nil && claims != nil {
+				principal = claims.Principal()
+			}
+		}
 	}
 
 	return Status{
 		PeerID:           peerIDStr,
+		Principal:        principal,
 		ControlPlaneURL:  s.cpURL,
 		AttachedRouters:  routerStrs,
 		IngressURLs:      ingressURLs,
@@ -435,9 +482,15 @@ func (s *Server) Close() error {
 		m.unregister()
 	}
 
+	if s.lapseStop != nil {
+		s.lapseStopOnce.Do(func() {
+			close(s.lapseStop)
+		})
+	}
 	if s.runCancel != nil {
 		s.runCancel()
 	}
+	s.renewalWG.Wait()
 
 	var errs []error
 	if s.node != nil {

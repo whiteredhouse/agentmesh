@@ -22,28 +22,45 @@ name: SDK
 on:
   push:
     branches: [main]
+    tags: ['v*']
     paths:
       - 'sdk/**'
+      - 'internal/**'
+      - 'cmd/agentmesh-node/**'
+      - 'cmd/agentmesh-control-plane/**'
+      - 'cmd/agentmesh-router/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'Makefile'
       - 'development/tools/agentmesh-cop/**'
       - 'api/agentmesh.proto'
       - 'hack/gen-sdk-proto.sh'
       - 'hack/gen-sdk-docs/**'
+      - 'hack/sdk-version.sh'
       - 'hack/verify-sdk-generated.sh'
       - 'site/content/docs/guides/native-sdks.md'
-      - 'tests/integration/sdk_*_test.go'
+      - 'tests/integration/**'
       - 'Dockerfile.agentmesh-sdk-*'
       - '.github/workflows/sdk.yml'
   pull_request:
     branches: [main]
     paths:
       - 'sdk/**'
+      - 'internal/**'
+      - 'cmd/agentmesh-node/**'
+      - 'cmd/agentmesh-control-plane/**'
+      - 'cmd/agentmesh-router/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'Makefile'
       - 'development/tools/agentmesh-cop/**'
       - 'api/agentmesh.proto'
       - 'hack/gen-sdk-proto.sh'
       - 'hack/gen-sdk-docs/**'
+      - 'hack/sdk-version.sh'
       - 'hack/verify-sdk-generated.sh'
       - 'site/content/docs/guides/native-sdks.md'
-      - 'tests/integration/sdk_*_test.go'
+      - 'tests/integration/**'
       - 'Dockerfile.agentmesh-sdk-*'
       - '.github/workflows/sdk.yml'
 
@@ -66,7 +83,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -101,13 +118,11 @@ jobs:
           docker build -f Dockerfile.agentmesh-sdk-js -t agentmesh-sdk-js:ci .
           docker build -f Dockerfile.agentmesh-sdk-python -t agentmesh-sdk-python:ci .
           # Without a token every example stops at enrollment with this
-          # message: the default command (the agent), the caller, and the
-          # two written with the official A2A SDK.
+          # message: the default command (the caller) and the caller written
+          # with the official A2A SDK.
           docker run --rm agentmesh-sdk-js:ci 2>&1 | grep -q 'exactly one of'
           docker run --rm agentmesh-sdk-python:ci 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-js:ci build/examples/call.js 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-python:ci examples/call.py 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-js:ci build/examples/a2a-agent.js 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-python:ci examples/a2a_agent.py 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-js:ci build/examples/a2a-call.js peer 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-python:ci examples/a2a_call.py peer 2>&1 | grep -q 'exactly one of'
+          docker run --rm agentmesh-sdk-js:ci build/examples/a2a-call.js peer a2a://agent 2>&1 | grep -q 'exactly one of'
+          docker run --rm agentmesh-sdk-python:ci examples/a2a_call.py peer a2a://agent 2>&1 | grep -q 'exactly one of'
+          # The testnet's echo agent (agentmesh-node-a2a-echo-template.yaml) loads these from a script outside /app.
+          docker run --rm -e NODE_PATH=/app/node_modules agentmesh-sdk-js:ci -e 'require("@a2a-js/sdk"); require("@a2a-js/sdk/server")'

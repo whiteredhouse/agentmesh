@@ -19,11 +19,18 @@ import {
   RELAY_FILE,
   RELAY_SCRIPT,
   ROUTER_LOSS_GRACE_MS,
+  SSE_MAX_BUFFER_CHARS,
+  canSignInFromOrigin,
   classify,
   createMachine,
+  isAllowedOidcUrl,
+  matchScopedPairCode,
   parseLabels,
   parseOffer,
   parseServer,
+  parseACPTarget,
+  parseSSEBuffer,
+  summarizeACPTool,
   lockRefusal,
   reduce,
   agentCallTarget,
@@ -35,8 +42,10 @@ import {
   relayServer,
   relayServerConfig,
   retryDelayMs,
+  shouldReconnectSSE,
   shouldRefreshBeforeJoin,
   signInUrl,
+  takeFragmentACP,
   takeFragmentOffer,
   takeSignInReturn,
 } from "./public/model.js";
@@ -455,4 +464,106 @@ test("one pairing token pairs one agent, even when two requests overlap while th
   assert.equal(results[0].value, "Claude Code");
   assert.match(results[1].reason.message, /already used or replaced/);
   await assert.rejects(pairWithToken(pairing, { name: "Cursor", relay_nonce: "c", proof: "p" }, 0, answer), /No pairing is open/);
+});
+
+test("parseACPTarget accepts <peer-id>/<service>, acp://<service> and bare service names, and rejects traversal", () => {
+  assert.deepEqual(parseACPTarget("12D3KooWPeer1234/devbox"), { peerId: "12D3KooWPeer1234", service: "devbox" });
+  assert.deepEqual(parseACPTarget("  acp://dev-box_1.0/ "), { peerId: "", service: "dev-box_1.0" });
+  assert.deepEqual(parseACPTarget("devbox"), { peerId: "", service: "devbox" });
+  for (const bad of ["", "   ", "http://devbox", "12D3KooWPeer1234/../etc", "12D3KooWPeer1234/a/b", "short/devbox", "12D3KooWPeer1234/dev box", "acp://..", "12D3KooWPeer1234/dev?x=1"]) {
+    assert.ok("error" in parseACPTarget(bad), `parseACPTarget(${JSON.stringify(bad)}) accepted invalid input`);
+  }
+});
+
+test("takeFragmentACP reads BuildPairDeepLink fragments without touching unrelated fragments", () => {
+  assert.equal(takeFragmentACP(""), undefined);
+  assert.equal(takeFragmentACP("#server=https://cp.example.com&token=mesh_dev_ab"), undefined);
+  assert.deepEqual(
+    takeFragmentACP("#server=https://cp.example.com&acp=12D3KooWPeer1234/devbox&session=sess_42&pair_code=a%2Bb%3Dc"),
+    { peerId: "12D3KooWPeer1234", service: "devbox", sessionId: "sess_42", pairCode: "a+b=c" },
+  );
+  assert.deepEqual(takeFragmentACP("#acp=acp%3A%2F%2Fdevbox"), { peerId: "", service: "devbox", sessionId: "", pairCode: "" });
+  assert.ok("error" in takeFragmentACP("#acp=12D3KooWPeer1234/../secret"));
+});
+
+test("parseSSEBuffer handles chunked frames, CRLF, comments and multi-line data", () => {
+  const first = parseSSEBuffer(": keepalive\r\n\r\nid: 7\r\ndata: {\"a\":1}\r\n\r\nid: 8\ndata: line1\ndata: line2\n\nid: 9\ndata: partial");
+  assert.deepEqual(first.events, [
+    { id: 7, data: '{"a":1}' },
+    { id: 8, data: "line1\nline2" },
+  ]);
+  assert.equal(first.rest, "id: 9\ndata: partial");
+  const second = parseSSEBuffer(first.rest + "\n\n");
+  assert.deepEqual(second.events, [{ id: 9, data: "partial" }]);
+  assert.equal(second.rest, "");
+
+  // A CRLF split across chunk boundaries must not prematurely trigger an event separator.
+  const split1 = parseSSEBuffer("id: 10\r\ndata: line1\r");
+  assert.deepEqual(split1.events, []);
+  const split2 = parseSSEBuffer(split1.rest + "\ndata: line2\r\n\r");
+  assert.deepEqual(split2.events, []);
+  const split3 = parseSSEBuffer(split2.rest + "\n");
+  assert.deepEqual(split3.events, [{ id: 10, data: "line1\nline2" }]);
+  assert.equal(split3.rest, "");
+});
+
+test("summarizeACPTool formats inputs, diffs and outputs as plain text", () => {
+  assert.equal(summarizeACPTool(undefined), "");
+  const text = summarizeACPTool({
+    rawInput: { cmd: "go test ./..." },
+    content: [{ type: "diff", path: "main.go", oldText: "old", newText: "new" }, { text: "ok" }],
+    rawOutput: "PASS",
+  });
+  assert.match(text, /"cmd": "go test \.\//);
+  assert.match(text, /diff main\.go\n- old\n\+ new/);
+  assert.match(text, /PASS/);
+});
+
+test("canSignInFromOrigin disables browser OIDC redirects on Android WebView virtual origin", () => {
+  assert.equal(canSignInFromOrigin("https://appassets.androidplatform.net/"), false);
+  assert.equal(canSignInFromOrigin("https://APPASSETS.ANDROIDPLATFORM.NET/index.html"), false);
+  assert.equal(canSignInFromOrigin(""), false);
+  assert.equal(canSignInFromOrigin("not a url"), false);
+  assert.equal(canSignInFromOrigin("https://app.sam-mesh.dev/"), true);
+  assert.equal(canSignInFromOrigin("http://127.0.0.1:8080/"), true);
+});
+
+test("isAllowedOidcUrl and signInUrl reject insecure or non-HTTP OIDC endpoints", () => {
+  assert.equal(isAllowedOidcUrl("https://idp.example.com/auth", "https://mesh.example.com"), true);
+  assert.equal(isAllowedOidcUrl("http://127.0.0.1:5556/dex/auth", "http://127.0.0.1:8080"), true);
+  // Remote HTTPS mesh cannot be downgraded to loopback or cleartext HTTP.
+  assert.equal(isAllowedOidcUrl("http://127.0.0.1:5556/dex/auth", "https://mesh.example.com"), false);
+  assert.equal(isAllowedOidcUrl("http://idp.example.com/auth", "https://mesh.example.com"), false);
+  assert.equal(isAllowedOidcUrl("intent://evil/#Intent;end", "https://mesh.example.com"), false);
+  assert.equal(isAllowedOidcUrl("javascript:alert(1)", "https://mesh.example.com"), false);
+  assert.equal(isAllowedOidcUrl("https://user:pass@idp.example.com/auth", "https://mesh.example.com"), false);
+
+  assert.throws(() => signInUrl({ authorizationEndpoint: "intent://evil/#Intent;end", clientId: "c", audience: "", server: "https://mesh.example.com" }, "https://app.example/", "s", "ch"));
+  assert.throws(() => signInUrl({ authorizationEndpoint: "http://127.0.0.1:5556/auth", clientId: "c", audience: "", server: "https://mesh.example.com" }, "https://app.example/", "s", "ch"));
+});
+
+test("agentCallTarget tolerates null or undefined tool inputs", () => {
+  assert.equal(agentCallTarget("discover_remote_services", undefined), "");
+  assert.equal(agentCallTarget("call_remote_tool", null), "");
+});
+
+test("matchScopedPairCode only releases pair code for matching peerId and service", () => {
+  const scoped = { peerId: "12D3KooWAlice", service: "devbox", code: "secret-pair-code" };
+  assert.equal(matchScopedPairCode(scoped, "12D3KooWAlice", "devbox"), "secret-pair-code");
+  assert.equal(matchScopedPairCode(scoped, "12D3KooWBob", "devbox"), "");
+  assert.equal(matchScopedPairCode(scoped, "12D3KooWAlice", "other"), "");
+  assert.equal(matchScopedPairCode(scoped, "12D3KooWAlice", ""), "");
+  assert.equal(matchScopedPairCode(undefined, "12D3KooWAlice", "devbox"), "");
+
+  const serviceOnly = { peerId: "", service: "devbox", code: "secret-pair-code" };
+  assert.equal(matchScopedPairCode(serviceOnly, "12D3KooWBob", "devbox"), "secret-pair-code");
+  assert.equal(matchScopedPairCode(serviceOnly, "12D3KooWBob", "other"), "");
+});
+
+test("shouldReconnectSSE skips exited sessions and SSE_MAX_BUFFER_CHARS is bounded", () => {
+  assert.equal(shouldReconnectSSE("exited"), false);
+  assert.equal(shouldReconnectSSE("running"), true);
+  assert.equal(shouldReconnectSSE("idle"), true);
+  assert.equal(shouldReconnectSSE("waiting_permission"), true);
+  assert.equal(SSE_MAX_BUFFER_CHARS, 4 * 1024 * 1024);
 });

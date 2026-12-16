@@ -23,6 +23,62 @@ node through the MCP registry server instead; see
 complementary: the node is the full member, the registry server is a light
 caller.
 
+## Quick wrap (`agentmesh-node wrap`)
+
+For coding agent CLIs (**Google Antigravity**, **Claude Code**, **Codex CLI**,
+and **Gemini CLI**), `agentmesh-node wrap` routes LLM traffic through the local
+multi-protocol gateway automatically without editing client config files:
+
+```bash
+agentmesh-node init                   # detect CLIs/keys/Ollama, install skills, start gateway
+agentmesh-node wrap -- agy            # Google Antigravity (GenAI or OpenAI ingress)
+agentmesh-node wrap -- claude         # Anthropic Messages ingress (/v1/messages)
+agentmesh-node wrap -- codex          # OpenAI Responses ingress (/v1/responses)
+agentmesh-node wrap -- gemini         # Gemini ingress (/v1beta/models/*)
+```
+
+Each wrapped session receives short-lived capability tokens (`amw_llm_*`),
+respects workspace and trust-zone modes (`mesh`, `public`, `both`,
+`offline`), and prints a token/spend receipt on exit. See the
+[Local-first LLM gateway guide](../llm-gateway/) for switching modes live,
+`--oauth-passthrough`, `--proxy-all`, and hot-attaching to a private mesh.
+
+## Portable Agent Plugin (Agent Plugins v1.0.0)
+
+The repository ships a portable [Agent Plugins v1.0.0](https://agent-plugins.org)
+package under `agents/` (`agents/plugin.json`, `agents/mcp.json`, and
+`agents/skills/agentmesh/SKILL.md`, also installed to `/usr/share/agentmesh/plugin/`
+by `.deb`/`.rpm`/`.apk` packages).
+
+Instead of pasting bearer tokens into each IDE's MCP config, `agents/mcp.json`
+launches `agentmesh-node mcp-stdio`:
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "agentmesh": {
+      "type": "stdio",
+      "command": "agentmesh-node",
+      "args": ["mcp-stdio"]
+    }
+  }
+}
+```
+
+`agentmesh-node mcp-stdio`:
+
+- Bridges stdio JSON-RPC to the local `agentmesh-node` Streamable HTTP `/mcp`
+  listener over `agentmesh.sock` (owner-only Unix socket, zero token needed) or
+  loopback TCP + `<data-dir>/api-token` on Windows.
+- Auto-starts the local gateway daemon if it is not yet running.
+- Inherits ephemeral wrap session tokens (`amw_llm_*`) automatically so wrapped
+  public sessions never bypass trust-zone isolation.
+- Emits live `notifications/tools/list_changed` whenever the operator flips
+  between `public` and `mesh`/`both` modes (from the CLI, `/ui`, or
+  `agentmesh-tray`), surfacing private mesh MCP tools immediately without
+  restarting the agent.
+
 ## What every client needs
 
 Three values, all printed by `agentmesh-node run --daemonize`:
@@ -42,22 +98,31 @@ is safe to put it in a shell profile or to let the agent run it.
 
 ## What the agent gets
 
-Six tools:
+When connected to a mesh in `mesh` or `both` mode, six mesh tools plus
+three read-only gateway tools:
 
 | Tool | Purpose |
 |---|---|
 | `get_mesh_info` | The routers the node holds, its connected peers, the local socket path. A quick health check. |
 | `list_local_services` | The services this node publishes. |
-| `discover_remote_services` | The services other nodes publish, by type (`mcp`, `inference`, `a2a`) and optionally by name. Returns the hosting peer ID for each. |
+| `discover_remote_services` | The services other nodes publish, by type (`mcp`, `inference`, `a2a`, `egress`, `acp`) and optionally by name. Returns the hosting peer ID for each. |
 | `find_remote_tools` | The tools behind MCP services, across the mesh or limited to a peer, a service, or a tool name. |
 | `describe_remote_tool` | The input schema of one tool on one peer. Call this before `call_remote_tool`, because the provider chooses the argument names. |
 | `call_remote_tool` | Run a tool on a peer. Takes `peer_id`, the namespaced `tool_name` (`mcp://service/tool`) and `arguments`. |
+| `get_gateway_status` | Read-only gateway trust-zone mode, active provider pin, and last served backend (filtered to the caller's trust zone). |
+| `list_inference_providers` | Read-only list of inference providers and model IDs reachable in the caller's trust zone. |
+| `get_usage_stats` | Read-only token, latency, public spend, and avoided-spend summary for the caller's session or trust zone. |
+
+In `public` or `offline` gateway modes (or before joining a mesh), only the
+three read-only gateway tools are exposed so a public session cannot invoke
+private mesh tools.
 
 Inference is not an MCP tool. `discover_remote_services` with
-`{"type":"inference"}` lists providers, but to use a model you send an
-ordinary OpenAI request to the node's `/v1` endpoint, with `base_url`
-`http://127.0.0.1:8080/v1` and the token as the API key. `/v1/models` lists
-the available models.
+`{"type":"inference"}` lists providers, and the node exposes OpenAI Chat
+(`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic
+Messages (`/v1/messages`), and Gemini (`/v1beta/models/*`) endpoints on the
+same local listener. `/v1/models` lists the models visible in the active trust
+zone.
 
 A2A agents are not MCP tools either. `discover_remote_services` with
 `{"type":"a2a"}` lists them with a `local_proxy_url`, and any stock A2A
@@ -78,7 +143,7 @@ Tools tell an agent what it can do. A skill tells it when and how to use
 them. `agentmesh-node` ships one:
 
 ```bash
-agentmesh-node skill install            # ~/.claude/skills/agentmesh/ and ~/.gemini/config/skills/agentmesh/
+agentmesh-node skill install            # ~/.claude/skills/, ~/.gemini/config/skills/, and ~/.codex/skills/
 agentmesh-node skill install --project  # ./.claude/skills/ and ./.agents/skills/ in the current repository
 agentmesh-node skill install --dir DIR  # anywhere else
 agentmesh-node skill list               # where it is installed and whether it is current
@@ -90,6 +155,14 @@ the installed copy differs from the one in the binary. Restart the client
 afterwards so that it loads both the skill and the tools.
 
 ## Claude Code
+
+**Recommended (zero hardcoded tokens, live mode/mesh refresh):**
+
+```bash
+claude mcp add --transport stdio agentmesh -- agentmesh-node mcp-stdio
+```
+
+Or connect directly over Streamable HTTP:
 
 ```bash
 claude mcp add --transport http agentmesh http://127.0.0.1:8080/mcp \
@@ -114,11 +187,41 @@ The equivalent file entry, where `type` is required:
 
 `claude mcp list` should report the server as connected. Tools load at
 session start. `/mcp` inside a session shows them, and `/skills` shows
-`agentmesh-p2p` once the skill is installed.
+`agentmesh` once the skill is installed.
+
+## Codex CLI
+
+Run Codex through the local gateway with:
+
+```bash
+agentmesh-node wrap -- codex
+```
+
+`wrap` points Codex at `http://127.0.0.1:8080/v1` (`/v1/responses`) with an
+ephemeral session key. `agentmesh-node skill install` writes the skill into
+`~/.codex/skills/agentmesh/SKILL.md`. To also call mesh MCP tools from Codex,
+register `http://127.0.0.1:8080/mcp` with `X-Mesh-Authentication: Bearer <token>`
+in `~/.codex/config.toml`.
 
 ## Google Antigravity
 
-Add to `~/.gemini/config/mcp_config.json`:
+**Recommended (zero hardcoded tokens, auto-starts gateway, live tool refresh):**
+
+Add to `~/.gemini/config/mcp_config.json` (or install the portable Agent Plugins
+v1.0.0 package from `agents/`):
+
+```json
+{
+  "mcpServers": {
+    "agentmesh": {
+      "command": "agentmesh-node",
+      "args": ["mcp-stdio"]
+    }
+  }
+}
+```
+
+Or connect over Streamable HTTP directly:
 
 ```json
 {
@@ -161,37 +264,34 @@ use the **Start** action shown above the entry, or run **MCP: List Servers**
 from the command palette. A server listed as stopped was read correctly and
 is waiting to be started. If you entered a wrong token, clear it with
 **MCP: Reset Cached Tokens**. New tools may not appear in a chat that is
-already in progress. Start a new chat and check that `agentmesh-p2p` is ticked in
+already in progress. Start a new chat and check that `agentmesh` is ticked in
 the tools picker. To use the server in all workspaces, put the same JSON in
 the user-level configuration (**MCP: Open User Configuration**). Copilot
 reads `~/.claude/skills/`, so the default skill install applies.
 
 ## Claude Desktop
 
-Claude Desktop launches stdio servers only, so it needs a bridge.
-[`mcp-remote`](https://www.npmjs.com/package/mcp-remote) is a small
-stdio-to-HTTP proxy that Claude Desktop can launch. Add it to
-`claude_desktop_config.json` (`~/Library/Application Support/Claude/` on
-macOS, `%APPDATA%\Claude\` on Windows):
+Claude Desktop launches stdio servers directly. Use the built-in
+`agentmesh-node mcp-stdio` bridge—no npm packages or hardcoded tokens required.
+Add it to `claude_desktop_config.json` (`~/Library/Application Support/Claude/`
+on macOS, `%APPDATA%\Claude\` on Windows):
 
 ```json
 {
   "mcpServers": {
     "agentmesh": {
-      "command": "npx",
-      "args": [
-        "mcp-remote", "http://127.0.0.1:8080/mcp", "--allow-http",
-        "--header", "X-Mesh-Authentication: Bearer <token>"
-      ]
+      "command": "agentmesh-node",
+      "args": ["mcp-stdio"]
     }
   }
 }
 ```
 
-`--allow-http` is needed because the node serves plain HTTP on loopback. Quit
-and reopen Claude Desktop. The tools appear under the connectors icon. On
-Windows the command may need to be `npx.cmd`. Claude's cloud-hosted "custom
-connectors" cannot reach a node on your machine, so use the bridge.
+Quit and reopen Claude Desktop. `agentmesh-node mcp-stdio` authenticates over
+`agentmesh.sock` (or `<data-dir>\api-token` on Windows), starts the gateway if
+stopped, and updates the exposed tool list live whenever you switch modes in
+`agentmesh-tray` or `agentmesh-node mode`. Claude's cloud-hosted "custom
+connectors" cannot reach a node on your machine, so always use the local bridge.
 
 ## OpenClaw
 

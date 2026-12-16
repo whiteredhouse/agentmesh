@@ -21,7 +21,7 @@
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { yamux } from "@chainsafe/libp2p-yamux";
-import { circuitRelayServer, circuitRelayTransport } from "@libp2p/circuit-relay-v2";
+import { circuitRelayServer } from "@libp2p/circuit-relay-v2";
 import { privateKeyFromProtobuf } from "@libp2p/crypto/keys";
 import { identify } from "@libp2p/identify";
 import type { Libp2p } from "@libp2p/interface";
@@ -30,13 +30,13 @@ import { tcp } from "@libp2p/tcp";
 import { tls } from "@libp2p/tls";
 import { createLibp2p } from "libp2p";
 import assert from "node:assert/strict";
-import { after, before, test } from "node:test";
-import { AUTH_PROTOCOL, authenticateWithPeer, authStreamHandler } from "./auth.ts";
+import { after, before, test, type TestContext } from "node:test";
+import { AUTH_PROTOCOL } from "./auth.ts";
 import { ROLE_ROUTER, loadBiscuit, verifyPeerBiscuit } from "./biscuit.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 import { credentialPredatesRotation } from "./credential.ts";
+import { authStreamHandler } from "./fake-peer.test-util.ts";
 import {
-  AuthFrameSchema,
   BootstrapEnrollRequestSchema,
   BootstrapEnrollResponseSchema,
   ControlPlaneInfoResponseSchema,
@@ -49,6 +49,7 @@ import {
 } from "./gen/agentmesh_pb.ts";
 import { Identity } from "./identity.ts";
 import { AgentMesh } from "./mesh.ts";
+import type { MeshSession } from "./session.ts";
 import { BanSet, EVENT_FRESHNESS_MS, verifyMeshEvent } from "./sync.ts";
 
 type Wasm = Awaited<ReturnType<typeof loadBiscuit>>;
@@ -82,6 +83,9 @@ class FakeControlPlane {
   keys: SigningKey[];
   banned: string[] = [];
   refreshes = 0;
+  /** The /policies reads so far, one per pull; the hook may hold an answer. */
+  policyReads = 0;
+  onPolicyRead: ((reads: number) => Promise<void>) | undefined;
   constructor(initial: SigningKey) {
     this.keys = [initial];
   }
@@ -127,6 +131,8 @@ class FakeControlPlane {
         );
       }
       if (req.method === "GET" && path === "/policies") {
+        this.policyReads++;
+        await this.onPolicyRead?.(this.policyReads);
         return proto(toBinary(PolicyConfigGetResponseSchema, create(PolicyConfigGetResponseSchema, { datalogRules: ['granted_publish_all_types(true) <- role("mesh:role:node")'] })));
       }
       if (req.method === "POST" && path === "/refresh") {
@@ -172,6 +178,9 @@ before(async () => {
     connectionEncrypters: [tls()],
     streamMuxers: [yamux()],
     services: { identify: identify(), relay: circuitRelayServer() },
+    // Every member in these tests dials from 127.0.0.1; libp2p's default of
+    // five inbound connections per host per second would refuse later joins.
+    connectionManager: { inboundConnectionThreshold: 1_000 },
   });
   const routerBiscuit = cp.current.mint(router.peerId.toString(), ROLE_ROUTER);
   await router.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => routerBiscuit, trustedKeys: () => cp.keys.map((k) => k.pub) }));
@@ -286,38 +295,44 @@ test("a pull learns a key rotation and refreshes the credential under the new ke
   }
 });
 
-test("a banned peer is hung up on and refused at the gate and the handshake", async () => {
+// A pull lifts only bans stamped in an earlier millisecond, so an unban pull must start in a new one.
+async function nextMillisecond(): Promise<void> {
+  const start = Date.now();
+  while (Date.now() === start) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+test("a banned peer is hung up on and refused at the gate", async () => {
   const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: cp.fetch });
   const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 });
   const peerIdentity = Identity.generate();
-  const peerBiscuit = cp.current.mint(peerIdentity.peerId, ROLE_NODE);
   const peer = await createLibp2p({
     privateKey: privateKeyFromProtobuf(peerIdentity.toLibp2pPrivateKey()),
-    transports: [tcp(), circuitRelayTransport()],
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
     connectionEncrypters: [tls()],
     streamMuxers: [yamux()],
     services: { identify: identify() },
   });
   try {
-    const relayed = session.relayAddresses[0];
-    assert.ok(relayed !== undefined, "no relayed address");
-    const frame = toBinary(AuthFrameSchema, create(AuthFrameSchema, { biscuit: peerBiscuit }));
-    const conn = await peer.dial(relayed);
-    await authenticateWithPeer(conn, frame, [cp.current.pub]);
-    assert.ok(session.authenticatedPeers.has(peerIdentity.peerId));
+    const direct = peer.getMultiaddrs()[0];
+    assert.ok(direct !== undefined, "the peer listens on nothing");
+    await session.connect(direct);
+    assert.equal(session.node.getConnections(peer.peerId).length, 1, "the member holds no connection to the peer");
 
-    // The control plane bans the peer; the next pull evicts it.
+    // The control plane bans the peer; the next pull hangs up on it.
     cp.banned = [peerIdentity.peerId];
     const result = await session.sync();
     assert.deepEqual(result.errors, []);
     assert.deepEqual(session.banned.peers(), [peerIdentity.peerId]);
-    assert.ok(!session.authenticatedPeers.has(peerIdentity.peerId), "admission survived the ban");
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(session.node.getConnections(peer.peerId).length, 0, "connection survived the ban");
 
-    // Its token still verifies, and it is still refused: a new connection at the gate ...
-    await assert.rejects(peer.dial(relayed).then((c) => authenticateWithPeer(c, frame, [cp.current.pub])));
-    // ... and outbound, before any dial, however the peer is named.
+    // It is refused: at the connection gater ...
+    await assert.rejects(session.node.dial(direct));
+    // ... and before any dial, however the peer is named.
+    await assert.rejects(session.connect(direct), /banned/);
     const cidForm = peerIdFromString(peerIdentity.peerId).toCID().toString();
     await assert.rejects(session.connect(`${routerAddr}/p2p-circuit/p2p/${peerIdentity.peerId}`), /banned/);
     await assert.rejects(session.connect(`${routerAddr}/p2p-circuit/p2p/${cidForm}`), /banned/);
@@ -327,15 +342,171 @@ test("a banned peer is hung up on and refused at the gate and the handshake", as
     // Lifted by the control plane: the next pull unbans it. A ban list that
     // names the peer in its CIDv1 form bans the same peer.
     cp.banned = [];
+    await nextMillisecond();
     await session.sync();
     assert.deepEqual(session.banned.peers(), []);
     cp.banned = [cidForm, "not-a-peer"];
     await session.sync();
     assert.deepEqual(session.banned.peers(), [peerIdentity.peerId]);
     cp.banned = [];
+    await nextMillisecond();
     await session.sync();
   } finally {
     await peer.stop();
+    await session.close();
+  }
+});
+
+test("an event that arrives while a pull is in flight is followed by another pull", async () => {
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: cp.fetch });
+  // No jitter, so a triggered pull is due at once; no periodic pull within the test.
+  const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 3_600_000, controlPlaneSyncJitterMs: 0 });
+  const start = cp.policyReads;
+  let secondPull!: () => void;
+  const pulledAgain = new Promise<void>((resolve) => (secondPull = resolve));
+  // The first triggered pull holds its /policies answer (it has read the
+  // control plane) while a second event triggers. The answer is released
+  // from a timer queued after the second trigger's, so that trigger comes
+  // due while the first pull is still in flight.
+  cp.onPolicyRead = (reads) => {
+    if (reads === start + 2) {
+      secondPull();
+    }
+    if (reads !== start + 1) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((release) => {
+      session.triggerSync();
+      setTimeout(release, 0);
+    });
+  };
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    session.triggerSync();
+    await Promise.race([pulledAgain, new Promise<void>((resolve) => (deadline = setTimeout(resolve, 5_000)))]);
+    assert.equal(cp.policyReads, start + 2, "the event that came during the pull was not followed by a pull of its own");
+  } finally {
+    clearTimeout(deadline);
+    cp.onPolicyRead = undefined;
+    await session.close();
+  }
+});
+
+/** Triggers a pull whose random delay is half the jitter; Math.random is mocked for this call only. */
+function triggerAtHalfJitter(t: TestContext, session: MeshSession): void {
+  const random = t.mock.method(Math, "random", () => 0.5);
+  try {
+    session.triggerSync();
+  } finally {
+    random.mock.restore();
+  }
+}
+
+test("a burst of events does not push back the pull the first one asked for", async (t) => {
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: cp.fetch });
+  const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 3_600_000, controlPlaneSyncJitterMs: 200 });
+  const start = cp.policyReads;
+  let pulled!: () => void;
+  const pulledOnce = new Promise<void>((resolve) => (pulled = resolve));
+  let burst: ReturnType<typeof setInterval> | undefined;
+  cp.onPolicyRead = (reads) => {
+    if (reads === start + 1) {
+      clearInterval(burst);
+      pulled();
+    }
+    return Promise.resolve();
+  };
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // Every event asks for a pull 100 ms after it, and they keep coming
+    // every 20 ms for well past the first one's delay.
+    triggerAtHalfJitter(t, session);
+    burst = setInterval(() => triggerAtHalfJitter(t, session), 20);
+    const outcome = await Promise.race([
+      pulledOnce.then(() => "pulled"),
+      new Promise<string>((resolve) => (deadline = setTimeout(() => resolve("burst over"), 5_000))),
+    ]);
+    assert.equal(outcome, "pulled", "the burst kept moving the triggered pull back");
+  } finally {
+    clearInterval(burst);
+    clearTimeout(deadline);
+    cp.onPolicyRead = undefined;
+    await session.close();
+  }
+});
+
+test("a pull that ends while a triggered one is still due leaves that one's timer alone", async (t) => {
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: cp.fetch });
+  const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 3_600_000, controlPlaneSyncJitterMs: 200 });
+  const start = cp.policyReads;
+  let secondPull!: () => void;
+  const pulledAgain = new Promise<void>((resolve) => (secondPull = resolve));
+  // The second event arrives while the first pull is reading /policies, and
+  // that pull ends long before the second event's timer fires.
+  cp.onPolicyRead = (reads) => {
+    if (reads === start + 1) {
+      triggerAtHalfJitter(t, session);
+    }
+    if (reads === start + 2) {
+      secondPull();
+    }
+    return Promise.resolve();
+  };
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // A triggered pull comes due 100 ms after its event.
+    triggerAtHalfJitter(t, session);
+    await Promise.race([pulledAgain, new Promise<void>((resolve) => (deadline = setTimeout(resolve, 5_000)))]);
+    assert.equal(cp.policyReads, start + 2, "the first pull's end replaced the pending triggered pull with a periodic one");
+  } finally {
+    clearTimeout(deadline);
+    cp.onPolicyRead = undefined;
+    await session.close();
+  }
+});
+
+test("a pull queued behind another does not let the first one schedule a periodic pull", async () => {
+  const intervalMs = 200;
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: cp.fetch });
+  const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: intervalMs, controlPlaneSyncJitterMs: 0 });
+  const start = cp.policyReads;
+  let releasedAt = 0;
+  let thirdPull!: (at: number) => void;
+  const pulledThird = new Promise<number>((resolve) => (thirdPull = resolve));
+  cp.onPolicyRead = (reads) => {
+    if (reads === start + 1) {
+      // As in the test above: a second event comes due while this pull is
+      // in flight, so its pull is queued behind this one.
+      return new Promise<void>((release) => {
+        session.triggerSync();
+        setTimeout(release, 0);
+      });
+    }
+    if (reads === start + 2) {
+      // The queued pull is slower than the periodic interval.
+      return new Promise<void>((release) =>
+        setTimeout(() => {
+          releasedAt = performance.now();
+          release();
+        }, 2 * intervalMs),
+      );
+    }
+    if (reads === start + 3) {
+      thirdPull(performance.now());
+    }
+    return Promise.resolve();
+  };
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    session.triggerSync();
+    const at = await Promise.race([pulledThird, new Promise<number>((resolve) => (deadline = setTimeout(() => resolve(-1), 5_000)))]);
+    assert.notEqual(at, -1, "no periodic pull followed the queued one");
+    // The next periodic pull is scheduled when the queued one ends, not by
+    // the first pull while the queued one is still running.
+    assert.ok(at - releasedAt >= intervalMs / 2, `a pull started ${Math.round(at - releasedAt)} ms after the queued one, want about ${intervalMs} ms`);
+  } finally {
+    clearTimeout(deadline);
+    cp.onPolicyRead = undefined;
     await session.close();
   }
 });

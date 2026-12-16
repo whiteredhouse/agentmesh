@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/version"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
@@ -43,7 +44,7 @@ const meshInstructions = `This MCP server connects this node to an Agent Mesh: a
 
 The mesh allows you to discover these remote services, list their tools, and call them.
 To use these remote services and their tools, the client can use the following flow:
-  1. find_remote_tools — discover what tools exist across the mesh (returns peer_id + namespaced tool_name + description). Optionally narrow by service_name or peer_id.
+  1. find_remote_tools — discover what tools exist across the mesh (returns peer_id + namespaced tool_name + description). Optionally narrow by service_name or peer_id; provide intent to rank tools by words in their names and descriptions.
   2. describe_remote_tool — fetch a specific tool's input_schema before calling it. Always do this so you know the argument shape.
   3. call_remote_tool — invoke it. Pass peer_id, the namespaced tool_name (scheme://service/tool, e.g. 'mcp://code-reviewer/review_pr'), and arguments as a JSON object whose keys match the input_schema.
 
@@ -67,7 +68,7 @@ Never print that token or echo it into the transcript. 'Authorization: Bearer <u
 func NewMCPServer(node *AgentMeshNode) *mcp.Server {
 	mcpServer := mcp.NewServer(&mcp.Implementation{
 		Name:    "agentmesh-node-mcp",
-		Version: "0.1.0",
+		Version: version.String(),
 	}, &mcp.ServerOptions{Instructions: meshInstructions})
 
 	// Add list_local_services tool
@@ -97,7 +98,7 @@ func NewMCPServer(node *AgentMeshNode) *mcp.Server {
 	// Add the find_remote_tools tool.
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Name:        "find_remote_tools",
-		Description: "Discover MCP tools available on hosted services across the mesh. Returns name + description per tool, plus the provider's declared labels (e.g. region) when known. Optionally narrow by peer_id, service_name, or tool_name (exact tool name; fastest — served from mesh announcements when available). intent is reserved for future ranking and is accepted-but-ignored.",
+		Description: "Discover MCP tools available on hosted services across the mesh. Returns name + description per tool, plus the provider's declared labels (e.g. region) when known. Optionally narrow by peer_id, service_name, or tool_name (exact tool name; fastest — served from mesh announcements when available). intent ranks by matching words in names and descriptions, retaining nonmatching tools; tool_name takes precedence.",
 	}, node.handleFindRemoteTools)
 
 	// Add the describe_remote_tool tool.
@@ -113,7 +114,7 @@ func NewMCPServer(node *AgentMeshNode) *mcp.Server {
 func NewUnauthenticatedMCPServer(controlPlaneURL string) *mcp.Server {
 	mcpServer := mcp.NewServer(&mcp.Implementation{
 		Name:    "agentmesh-node-mcp-unauth",
-		Version: "0.1.0",
+		Version: version.String(),
 	}, &mcp.ServerOptions{Instructions: "This node is unauthenticated. Use the get_login_instructions tool or help_user_login prompt."})
 
 	joinCmd := "agentmesh-node join"
@@ -335,16 +336,10 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 		}
 	}
 
-	// Load caller's task biscuit from ctx when present, falling back to this node's biscuit
-	biscuitBytes := n.GetRequestIdentity(ctx)
-	if len(biscuitBytes) == 0 && n.Store != nil {
-		var loadErr error
-		biscuitBytes, loadErr = n.Store.LoadIdentity()
-		if loadErr != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("failed to load identity biscuit: %w", loadErr)
-		}
-	}
+	// Load caller's task biscuit from ctx when present, falling back to a sealed
+	// copy of this node's standing biscuit so outbound peers never see an unsealed
+	// standing credential.
+	biscuitBytes := n.GetOutboundRequestIdentity(ctx)
 	if len(biscuitBytes) == 0 {
 		cleanup()
 		return nil, nil, fmt.Errorf("failed to load identity biscuit: empty credential")
@@ -405,7 +400,7 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 
 	// Handoff to SDK using custom transport
 	transport := NewStreamTransport(s)
-	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "agentmesh-node-mcp-client", Version: "0.1.0"}, nil)
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "agentmesh-node-mcp-client", Version: version.String()}, nil)
 
 	session, err := mcpClient.Connect(ctx, transport, nil)
 	if err != nil {
@@ -424,9 +419,13 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 // fetchRemoteServiceCatalog calls the remote peer's list_local_services
 // MCP tool with the type filter and returns the parsed catalog.
 func (n *AgentMeshNode) fetchRemoteServiceCatalog(ctx context.Context, peerID peer.ID, typeStr string) ([]*api.ServiceInfo, error) {
+	return n.fetchRemoteServiceCatalogWithLabels(ctx, peerID, typeStr, nil)
+}
+
+func (n *AgentMeshNode) fetchRemoteServiceCatalogWithLabels(ctx context.Context, peerID peer.ID, typeStr string, requiredLabels map[string]string) ([]*api.ServiceInfo, error) {
 	n.preparePeerAddrs(ctx, peerID)
 
-	session, cleanup, err := n.ConnectMCPSession(ctx, peerID, "system://"+api.CatalogTarget, nil)
+	session, cleanup, err := n.ConnectMCPSession(ctx, peerID, "system://"+api.CatalogTarget, requiredLabels)
 	if err != nil {
 		return nil, err
 	}
@@ -637,8 +636,8 @@ func (n *AgentMeshNode) preparePeerAddrs(ctx context.Context, targetPeer peer.ID
 	}
 
 	// A peer that announced no circuit is still reachable through the
-	// routers that admitted both of us: an SDK agent publishes no address at
-	// all, and a node's direct addresses may be on a network this one cannot
+	// routers that admitted both of us: a peer may publish no address at
+	// all, and its direct addresses may be on a network this one cannot
 	// reach. Every router relays for the peers it authenticated, so each is
 	// a path worth trying; libp2p dials direct addresses first and these after.
 	if !slices.ContainsFunc(validAddrs, func(ma multiaddr.Multiaddr) bool { return circuitRelay(ma) != "" }) {

@@ -190,9 +190,12 @@ func (c *nodeStateCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.routerCandsDesc, prometheus.GaugeValue, float64(len(cands)), "any")
 	ch <- prometheus.MustNewConstMetric(c.routerCandsDesc, prometheus.GaugeValue, float64(matching), "selector")
 
+	now := time.Now()
 	authenticated := 0
-	n.authPeers.Range(func(_, _ any) bool {
-		authenticated++
+	n.authPeers.Range(func(_, v any) bool {
+		if exp, ok := v.(time.Time); ok && now.Before(exp) {
+			authenticated++
+		}
 		return true
 	})
 	ch <- prometheus.MustNewConstMetric(c.authenticatedDesc, prometheus.GaugeValue, float64(authenticated))
@@ -217,17 +220,21 @@ func serviceTypeLabel(t api.ServiceType) string {
 	return strings.ToLower(strings.TrimPrefix(t.String(), "SERVICE_TYPE_"))
 }
 
+func (n *AgentMeshNode) metricsGatherer() prometheus.Gatherer {
+	n.metricsOnce.Do(func() {
+		n.metricsRegistry = prometheus.NewRegistry()
+		n.metricsRegistry.MustRegister(newNodeStateCollector(n))
+	})
+	return n.metricsRegistry
+}
+
 // metricsHandler serves the process-wide registry, which carries the request
 // and inference counters and the Go runtime, alongside this node's own state.
 // The state collector is per node so two nodes in one process (tests,
 // agentmesh-one) never fight over a registration.
 func (n *AgentMeshNode) metricsHandler() http.Handler {
-	n.metricsOnce.Do(func() {
-		n.metricsRegistry = prometheus.NewRegistry()
-		n.metricsRegistry.MustRegister(newNodeStateCollector(n))
-	})
 	return promhttp.HandlerFor(
-		prometheus.Gatherers{prometheus.DefaultGatherer, n.metricsRegistry},
+		prometheus.Gatherers{prometheus.DefaultGatherer, n.metricsGatherer()},
 		promhttp.HandlerOpts{},
 	)
 }

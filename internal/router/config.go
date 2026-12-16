@@ -15,6 +15,7 @@
 package router
 
 import (
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/multiformats/go-multiaddr"
 )
 
@@ -101,6 +103,10 @@ type Options struct {
 	// HTTP requests arriving on the router's WebSocket listen addrs, letting a
 	// single port carry both libp2p and REST traffic (single-port mode).
 	HTTPFallbackHandler http.Handler
+	// HTTPFallbackTLSConfig, when set, enables native TLS termination on the
+	// router's WebSocket listener (ws.WithTLSConfig), serving both WSS libp2p
+	// upgrades and HTTPS fallback requests behind one certificate.
+	HTTPFallbackTLSConfig *tls.Config
 	// ConnsPerSourceIP is the inbound connection cap per source address,
 	// and scales the per-address connection rate limit with it. Zero
 	// derives it from HighWaterMark: one address may hold at most a
@@ -115,6 +121,9 @@ type Options struct {
 	// to a non-loopback host. Off by default: whoever answers that URL is
 	// the trust root.
 	AllowInsecureControlPlane bool
+	// CACertPath names a PEM CA certificate bundle used to verify the control
+	// plane HTTPS and peer router /wss TLS certificates (custom-only pool).
+	CACertPath string
 	// MetricsAddr, when set, serves /metrics, /healthz and /readyz on a
 	// plain HTTP listener separate from the libp2p ports. Off by default:
 	// the listener is unauthenticated, so the operator names where it binds.
@@ -203,8 +212,8 @@ func (o *Options) Validate() error {
 			return fmt.Errorf("external address %q: %w", s, err)
 		}
 	}
-	if (o.IngressTLSCertPath == "") != (o.IngressTLSKeyPath == "") {
-		return fmt.Errorf("both IngressTLSCertPath and IngressTLSKeyPath must be specified together")
+	if err := tlsconfig.ValidatePair(o.IngressTLSCertPath, o.IngressTLSKeyPath); err != nil {
+		return fmt.Errorf("both IngressTLSCertPath and IngressTLSKeyPath must be specified together: %w", err)
 	}
 	if o.IngressAddr != "" {
 		host, _, err := net.SplitHostPort(o.IngressAddr)
@@ -240,6 +249,9 @@ func (o *Options) Validate() error {
 		return fmt.Errorf("public_control_plane_url: %w", err)
 	} else if normalizedPublicCP != "" {
 		o.PublicControlPlaneURL = normalizedPublicCP
+	}
+	if err := tlsconfig.ValidateCACertURL(o.CACertPath, o.ControlPlaneURL); err != nil {
+		return err
 	}
 	return api.ValidateControlPlaneTransport(o.ControlPlaneURL, o.AllowInsecureControlPlane)
 }

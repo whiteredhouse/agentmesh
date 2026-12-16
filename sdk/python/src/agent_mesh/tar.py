@@ -12,16 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Task-Scoped Authorization Rule (TAR) validation, tar_block encoding/decoding,
-and multi-hop intersection evaluation, mirroring api/tar.go."""
+"""Task-Scoped Authorization Rule (TAR) validation and tar_block
+encoding/decoding, mirroring api/tar.go."""
 
 from __future__ import annotations
 
 import base64
 import json
 import re
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from importlib import resources
 from typing import Callable, Sequence
 
@@ -32,9 +31,9 @@ _DATALOG: dict = json.loads(resources.files("agent_mesh._gen").joinpath("datalog
 _TAR_BLOCK_SOURCE_RE = re.compile(_DATALOG["tar_block_source_pattern"])
 _HTTP_METHOD_RE = re.compile(_DATALOG["http_method_syntax"])
 _DNS_NAME_RE = re.compile(
-    r"^(?:(?:\*\.)?[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*(?:\.\*)?|\*)$"
+    r"\A(?:(?:\*\.)?[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*(?:\.\*)?|\*)\Z"
 )
-_VALID_SERVICE_TYPES = frozenset({"mcp", "a2a", "inference", "http", "egress", "system"})
+_VALID_SERVICE_TYPES = frozenset({"mcp", "a2a", "inference", "http", "egress", "acp", "system"})
 
 
 def _is_printable_ascii(s: str) -> bool:
@@ -85,7 +84,7 @@ def validate_service_pattern(s: str) -> None:
         raise ValueError(f'invalid service type "{scheme}" in {s}')
     if not target or "/" in target or "?" in target or "#" in target or "@" in target or target.count("*") > 1:
         raise ValueError(f'invalid service target "{target}" in {s}')
-    if target != "*" and not _DNS_NAME_RE.match(target):
+    if target != "*" and not _DNS_NAME_RE.fullmatch(target):
         raise ValueError(f'invalid service format {s!r}: "{target}" is not a valid DNS name')
     if scheme == "egress" and target != target.lower():
         raise ValueError(f"invalid egress service {s!r}: hostname must be lowercase")
@@ -161,7 +160,7 @@ def validate_task_rule(r: agentmesh_pb2.TaskRule) -> None:
                 raise ValueError(f"invalid tool name {tool!r} in allowed_tools")
 
         def _check_method(m: str) -> None:
-            if not _HTTP_METHOD_RE.match(m):
+            if not _HTTP_METHOD_RE.fullmatch(m):
                 raise ValueError(f"invalid HTTP method {m!r}")
 
         def _check_perm(perm: str) -> None:
@@ -243,17 +242,23 @@ def decode_tar_block_payload(b64_payload: str) -> agentmesh_pb2.TaskAuthorizatio
 
 
 def parse_tar_block_source(block_source: str) -> agentmesh_pb2.TaskAuthorizationRule:
-    m = _TAR_BLOCK_SOURCE_RE.match(block_source.strip())
+    m = _TAR_BLOCK_SOURCE_RE.fullmatch(block_source.strip())
     if not m:
         raise ValueError('non-authority block does not match single tar_block("<base64url>") grammar')
     return decode_tar_block_payload(m.group(1))
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def _tar_expire_datetime(rule: agentmesh_pb2.TaskAuthorizationRule) -> datetime | None:
     if not rule.HasField("expire_time"):
         return None
     ts = rule.expire_time
-    return datetime.fromtimestamp(ts.seconds + ts.nanos / 1e9, tz=timezone.utc)
+    # Use exact integer arithmetic instead of float64 seconds+nanos/1e9, which
+    # rounds max valid protobuf Timestamp (9999-12-31T23:59:59.999999999Z) up
+    # into year 10000 and raises ValueError.
+    return _EPOCH + timedelta(seconds=ts.seconds, microseconds=ts.nanos // 1000)
 
 
 def effective_tar_expiration(authority_expiration: datetime, rules: Sequence[agentmesh_pb2.TaskAuthorizationRule]) -> datetime:
@@ -263,90 +268,3 @@ def effective_tar_expiration(authority_expiration: datetime, rules: Sequence[age
         if exp is not None and exp < effective:
             effective = exp
     return effective
-
-
-@dataclass(frozen=True)
-class TaskRequestContext:
-    service_type: str
-    service_name: str
-    has_http: bool = False
-    method: str = ""
-    path: str = ""
-    mcp_tool: str = ""
-    allow_mcp_stream_init: bool = False
-
-
-def match_service_pattern(pattern: str, service_type: str, service_name: str) -> bool:
-    if not service_type or not service_name or not pattern:
-        return False
-    if pattern == "*":
-        return True
-    pat_type, sep, pat_target = pattern.partition("://")
-    if not sep or pat_type != service_type or not pat_target:
-        return False
-    if pat_target == "*":
-        return True
-    if pat_target.startswith("*.") and not pat_target.endswith(".*"):
-        return service_name.endswith(pat_target[1:])
-    if pat_target.endswith(".*") and not pat_target.startswith("*."):
-        return service_name.startswith(pat_target[:-1])
-    return service_name == pat_target
-
-
-def is_safe_request_http_path(req_path: str) -> bool:
-    if not req_path.startswith("/") or "?" in req_path or "#" in req_path or _has_encoded_path_traversal(req_path):
-        return False
-    for seg in req_path.split("/"):
-        if seg in (".", ".."):
-            return False
-    return True
-
-
-def match_http_path(pattern: str, req_path: str) -> bool:
-    if not pattern or not is_safe_request_http_path(req_path):
-        return False
-    if pattern.endswith("*"):
-        return req_path.startswith(pattern[:-1])
-    return req_path == pattern
-
-
-def match_task_rule(rule: agentmesh_pb2.TaskRule, req: TaskRequestContext) -> bool:
-    if not rule.allowed_services:
-        return False
-    if not any(match_service_pattern(pat, req.service_type, req.service_name) for pat in rule.allowed_services):
-        return False
-    # Note: rule.allowed_resources and operation.allowed_permissions are opaque
-    # to the wire PEP and consumed by CloudTokenExchanger at egress.
-    if rule.HasField("operation"):
-        op = rule.operation
-        if op.allowed_tools:
-            if req.service_type != "mcp":
-                return False
-            if not req.mcp_tool:
-                if not req.allow_mcp_stream_init:
-                    return False
-            elif req.mcp_tool not in op.allowed_tools:
-                return False
-        if op.allowed_methods or op.allowed_paths:
-            if not req.has_http or not req.method or req.method == "CONNECT" or not is_safe_request_http_path(req.path):
-                return False
-            if op.allowed_methods and req.method not in op.allowed_methods:
-                return False
-            if op.allowed_paths and not any(match_http_path(pat, req.path) for pat in op.allowed_paths):
-                return False
-    return True
-
-
-def evaluate_task_rules(
-    chain: Sequence[agentmesh_pb2.TaskAuthorizationRule],
-    req: TaskRequestContext,
-    now: datetime,
-) -> None:
-    for i, tar in enumerate(chain):
-        exp = _tar_expire_datetime(tar)
-        if exp is not None and now > exp:
-            raise ValueError(f"TaskAuthorizationRule block {i + 1} ({tar.name!r}) is expired")
-        if len(tar.rules) == 0:
-            raise ValueError(f"TaskAuthorizationRule block {i + 1} ({tar.name!r}) has no rules (fail-closed)")
-        if not any(match_task_rule(r, req) for r in tar.rules):
-            raise ValueError(f"request denied by TaskAuthorizationRule block {i + 1} ({tar.name!r})")

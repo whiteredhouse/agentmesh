@@ -5,20 +5,6 @@
   {{ partial "head.html" . }}
   <meta name="page-type" content="software">
   <meta name="site-kind" content="software">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=Google+Sans+Code:wght@400;500&display=swap">
-  <script>
-    // Apply the same colour mode the docs use (td-color-theme) before first paint.
-    (function () {
-      var mode = 'auto';
-      try { mode = localStorage.getItem('td-color-theme') || 'auto'; } catch (e) {}
-      if (mode === 'auto') {
-        mode = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-      }
-      document.documentElement.setAttribute('data-bs-theme', mode === 'dark' ? 'dark' : 'light');
-    })();
-  </script>
 </head>
 
 <body class="agentmesh-landing-page">
@@ -59,7 +45,8 @@
         <a href="#deployment">Deployment</a>
         <a href="#security">Security</a>
         <a href="#demos">Demos</a>
-        <a href="{{ "docs/" | relURL }}" class="gm-nav-docs">Docs</a>
+        <a href="{{ "portal/" | relURL }}">Portal</a>
+        <a href="{{ "docs/" | relURL }}">Docs</a>
       </nav>
       <div class="gm-bar-actions">
         <button type="button" class="gm-icon-btn" data-gm-theme aria-label="Switch to dark theme">
@@ -69,7 +56,7 @@
         <a href="{{ .Site.Params.github_repo }}" class="gm-icon-btn" target="_blank" rel="noopener" aria-label="Agent Mesh on GitHub">
           <svg aria-hidden="true"><use href="#i-github"/></svg>
         </a>
-        <a href="{{ "docs/getting-started/your-own-mesh/" | relURL }}" class="gm-btn gm-btn-filled gm-bar-cta">Start your own mesh</a>
+        <a href="{{ "portal/" | relURL }}" class="gm-btn gm-btn-filled gm-bar-cta">Create your mesh</a>
         <button type="button" class="gm-icon-btn gm-menu-btn" data-gm-menu aria-controls="gm-nav" aria-expanded="false" aria-label="Open menu">
           <svg class="gm-menu-open" aria-hidden="true"><use href="#i-menu"/></svg>
           <svg class="gm-menu-close" aria-hidden="true"><use href="#i-close"/></svg>
@@ -96,7 +83,7 @@
             <li><span class="gm-dot gm-c-green"></span><code>egress://</code> APIs</li>
           </ul>
           <div class="gm-actions">
-            <a href="{{ "docs/getting-started/your-own-mesh/" | relURL }}" class="gm-btn gm-btn-filled">Start your own mesh</a>
+            <a href="{{ "portal/" | relURL }}" class="gm-btn gm-btn-filled">Create your mesh</a>
             <a href="{{ "docs/" | relURL }}" class="gm-btn gm-btn-outlined">Read the docs</a>
           </div>
         </div>
@@ -106,7 +93,7 @@
             <div class="gm-code-head">
               <span class="gm-code-tab"><svg aria-hidden="true"><use href="#i-code"/></svg>bash</span>
               <span class="gm-code-title">Run your own mesh</span>
-              <button type="button" class="gm-code-copy" data-copy-text="curl -sSLO https://google.github.io/agentmesh/install.sh&#10;bash install.sh&#10;agentmesh-one --data-dir ~/mesh --port 8080 &amp;&#10;agentmesh-node join http://127.0.0.1:8080 --bootstrap-token-path ~/mesh/join-token&#10;agentmesh-node run --daemonize&#10;agentmesh-node skill install" aria-label="Copy commands">
+              <button type="button" class="gm-code-copy" data-copy-text="curl -sSLO https://google.github.io/agentmesh/install.sh&#10;bash install.sh&#10;agentmesh-one --data-dir ~/mesh --port 8090 &amp;&#10;until [ -s ~/mesh/join-token ]; do sleep 0.2; done&#10;agentmesh-node join http://127.0.0.1:8090 --bootstrap-token-path ~/mesh/join-token&#10;agentmesh-node run --daemonize&#10;agentmesh-node skill install" aria-label="Copy commands">
                 <svg class="gm-copy-icon" aria-hidden="true"><use href="#i-copy"/></svg>
                 <svg class="gm-copied-icon" aria-hidden="true"><use href="#i-check"/></svg>
                 <span data-copy-label>Copy</span>
@@ -117,16 +104,16 @@
 <span class="p">$</span> bash install.sh
 
 <span class="c"># 2. Start control plane, router and web console</span>
-<span class="p">$</span> agentmesh-one --data-dir ~/mesh --port 8080 &amp;
+<span class="p">$</span> agentmesh-one --data-dir ~/mesh --port 8090 &amp;
 
 <span class="c"># 3. Enroll a node and start it in the background</span>
-<span class="p">$</span> agentmesh-node join http://127.0.0.1:8080 \
+<span class="p">$</span> agentmesh-node join http://127.0.0.1:8090 \
     --bootstrap-token-path ~/mesh/join-token
 <span class="p">$</span> agentmesh-node run --daemonize
 
 <span class="c"># 4. Give your agent the mesh skill</span>
 <span class="p">$</span> agentmesh-node skill install
-<span class="ok">✓ Ready — Console at http://127.0.0.1:8080/console</span></code></pre>
+<span class="ok">✓ Ready — Console at http://127.0.0.1:8090/console</span></code></pre>
           </div>
         </div>
       </div>
@@ -314,12 +301,14 @@
           </div>
           <div class="gm-code">
             <div class="gm-code-head"><span class="gm-code-tab"><svg aria-hidden="true"><use href="#i-code"/></svg>python</span><span class="gm-code-title">subagent.py</span></div>
-            <pre class="gm-code-body"><code><span class="k">from</span> agentmesh <span class="k">import</span> MeshSession, Rule
+            <pre class="gm-code-body"><code><span class="k">from</span> agent_mesh <span class="k">import</span> pb
 
-sub = session.attenuate([
-    Rule(service=<span class="s">"orders-db"</span>, action=<span class="s">"mcp:call"</span>,
-         resource=<span class="s">"mcp://orders-db/tools/list_orders"</span>)
-]).seal()
+sub = session.attenuate(pb.TaskAuthorizationRule(
+    rules=[pb.TaskRule(
+        allowed_services=[<span class="s">"mcp://orders-db"</span>],
+        operations=[pb.TaskOperation(mcp_tools=[<span class="s">"list_orders"</span>])],
+    )]
+)).seal()
 <span class="c"># The sub-agent cannot call delete_order</span></code></pre>
           </div>
         </div>
@@ -383,6 +372,10 @@ resource mcp://orders-db/tools/list_orders</code></pre>
         </div>
         <div class="gm-grid-3">
           <article class="gm-video">
+            <header><h3>Multi-protocol LLM gateway &amp; trust zones</h3><a href="{{ "docs/guides/llm-gateway/" | relURL }}">Read the guide<svg aria-hidden="true"><use href="#i-arrow"/></svg></a></header>
+            <video controls preload="metadata" src="{{ "demo-llm-gateway.mp4" | relURL }}" aria-label="Local-first multi-protocol LLM gateway demo"></video>
+          </article>
+          <article class="gm-video">
             <header><h3>Sandboxed agents with zero keys</h3><a href="{{ "docs/preview/sandboxed-agents/" | relURL }}">Read the guide<svg aria-hidden="true"><use href="#i-arrow"/></svg></a></header>
             <video controls preload="metadata" src="{{ "demo-sandboxed-agent.mp4" | relURL }}" aria-label="Sandboxed agents demo"></video>
           </article>
@@ -407,10 +400,13 @@ resource mcp://orders-db/tools/list_orders</code></pre>
       <div class="gm-wrap">
         <div class="gm-close-band">
           <div>
-            <h2 id="h-close">Your own mesh on one laptop</h2>
-            <p><code>agentmesh-one</code> runs the control plane, router and web console in a single process.</p>
+            <h2 id="h-close">Your own mesh in minutes</h2>
+            <p>Configure <code>agentmesh-one</code> for Codespaces, Cloud Run, Docker, SkyPilot, or Kubernetes in the static portal—zero backend, zero login.</p>
           </div>
-          <a href="{{ "docs/getting-started/your-own-mesh/" | relURL }}" class="gm-btn gm-btn-filled">Start your own mesh</a>
+          <div class="gm-actions" style="margin-top: 0;">
+            <a href="{{ "portal/" | relURL }}" class="gm-btn gm-btn-filled">Open Control Plane Portal</a>
+            <a href="{{ "docs/getting-started/your-own-mesh/" | relURL }}" class="gm-btn gm-btn-outlined">Walkthrough guide</a>
+          </div>
         </div>
         <div class="gm-grid-4">
           <a href="{{ "docs/getting-started/" | relURL }}" class="gm-doc">
@@ -445,6 +441,7 @@ resource mcp://orders-db/tools/list_orders</code></pre>
         <span>Agent Mesh</span>
       </a>
       <nav aria-label="Footer">
+        <a href="{{ "portal/" | relURL }}">Portal</a>
         <a href="{{ "docs/" | relURL }}">Documentation</a>
         <a href="{{ "docs/getting-started/quickstart/" | relURL }}">Quickstart</a>
         <a href="{{ "docs/privacy/" | relURL }}">Privacy</a>
@@ -531,7 +528,7 @@ resource mcp://orders-db/tools/list_orders</code></pre>
             copyBtn.classList.add('is-copied');
             label.textContent = 'Copied';
             setTimeout(function () { copyBtn.classList.remove('is-copied'); label.textContent = 'Copy'; }, 1600);
-          });
+          }).catch(function () {});
         });
       }
     })();

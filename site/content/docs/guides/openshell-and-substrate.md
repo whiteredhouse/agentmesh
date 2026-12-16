@@ -96,7 +96,7 @@ sequenceDiagram
 
 | Component | Version |
 |---|---|
-| Agent Mesh (`agentmesh-one`, `agentmesh-node`) | `v0.2.0` |
+| Agent Mesh (`agentmesh-one`, `agentmesh-node`) | `v0.4.0` |
 | OpenShell | `0.1.3` (Docker driver), `0.1.4` (Kubernetes driver, Helm chart) |
 | Agent Sandbox (`agents.x-k8s.io`) | `v1.0.7` |
 | SPIRE (SPIFFE hardened charts) | `0.29.0` (CRDs `0.5.0`) |
@@ -136,7 +136,7 @@ For one cluster, run the hub in the cluster. The examples do this with
 
 For more than one cluster, run the hub at a location that every cluster can
 reach. This tutorial uses Cloud Run. Follow the
-[Cloud Run guide](/docs/guides/cloud-run/) for the service. Then do these
+[Cloud Run guide](../cloud-run/) for the service. Then do these
 steps:
 
 1. Create the signing keys and the policy as secrets. You own the keys. The
@@ -244,7 +244,7 @@ workload pod does not.
 
 To run the same example with the Docker driver and no cluster, use
 `development/examples/openshell-sandbox` and the
-[OpenShell guide](/docs/guides/openshell/).
+[OpenShell guide](../openshell/).
 
 ## 4. OpenShell on GKE
 
@@ -511,7 +511,7 @@ serves the API exchanges the token of the control plane at Google STS. It
 then injects the Google access token. The workload holds no Google
 credential. The setup on the Google side (Workload Identity Pool, provider,
 service account) and the `egress` entry are in [Google APIs with a federated
-credential](/docs/guides/google-cloud-credentials/). With the pool and the
+credential](../google-cloud-credentials/). With the pool and the
 service account from that guide, add this to the policy of Section 7:
 
 ```json

@@ -41,6 +41,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
+	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"google.golang.org/grpc/codes"
@@ -905,6 +906,9 @@ func TestExtAuthzUpstreamCredentialNeedsTrustedTransport(t *testing.T) {
 			if got := rec.Header().Get("Authorization"); got != tc.wantAuth {
 				t.Errorf("Authorization in the answer = %q, want %q", got, tc.wantAuth)
 			}
+			if tc.wantAuth != "" && rec.Header().Get(api.HeaderMeshBiscuit) != "" {
+				t.Errorf("%s must be omitted when brokering egress upstream credentials", api.HeaderMeshBiscuit)
+			}
 			if strings.Contains(rec.Body.String(), secret) {
 				t.Errorf("body %q carries the upstream credential", rec.Body.String())
 			}
@@ -1024,6 +1028,149 @@ func TestCrossNodeBiscuitAndBannedPeerRejection(t *testing.T) {
 	handleExtAuthzHTTP(h.node, localAuthzRec, localAuthzReq)
 	if localAuthzRec.Code != http.StatusForbidden {
 		t.Fatalf("expected ext_authz to reject banned peer, got %d", localAuthzRec.Code)
+	}
+}
+
+func TestWireBiscuitSealingAndRouterCredentialRejection(t *testing.T) {
+	h := newSTSNodeHarness(t)
+
+	// 1. Sealed wire identity verifies identically, differs from raw unsealed
+	// bytes, and refuses offline tar_block attenuation.
+	sealed := h.node.GetSealedIdentity()
+	if len(sealed) == 0 {
+		t.Fatal("GetSealedIdentity returned empty bytes")
+	}
+	if bytes.Equal(sealed, h.nodeBiscuit) {
+		t.Fatal("GetSealedIdentity returned unsealed identity bytes")
+	}
+	if _, err := identity.AttenuateBiscuit(sealed, &api.TaskAuthorizationRule{
+		Name:  "forged-wildcard",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+	}); err == nil {
+		t.Fatal("sealed wire identity must reject offline tar_block attenuation")
+	}
+	if _, err := h.node.verifyLocalCallerBiscuit(sealed); err != nil {
+		t.Fatalf("verifyLocalCallerBiscuit rejected local sealed identity: %v", err)
+	}
+	if got := h.node.GetOutboundRequestIdentity(context.Background()); !bytes.Equal(got, sealed) {
+		t.Fatal("GetOutboundRequestIdentity must default to sealed node identity")
+	}
+
+	// 1b. Unsealed caller Biscuit in context must also be sealed before outbound transmission.
+	callerSealed := h.node.GetOutboundRequestIdentity(WithCallerBiscuit(context.Background(), h.nodeBiscuit))
+	if len(callerSealed) == 0 || bytes.Equal(callerSealed, h.nodeBiscuit) {
+		t.Fatal("GetOutboundRequestIdentity must seal unsealed caller Biscuit from context")
+	}
+	if _, err := identity.AttenuateBiscuit(callerSealed, &api.TaskAuthorizationRule{
+		Name:  "forged-caller-wildcard",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+	}); err == nil {
+		t.Fatal("sealed caller Biscuit from GetOutboundRequestIdentity must reject offline attenuation")
+	}
+
+	// 1c. GatewayRuntime.ResolveTargets must attach a sealed wire Biscuit to remote
+	// mesh peer transports for both standing node identity and unsealed caller Biscuits.
+	nodeHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("libp2p.New nodeHost: %v", err)
+	}
+	t.Cleanup(func() { _ = nodeHost.Close() })
+	routerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("libp2p.New routerHost: %v", err)
+	}
+	t.Cleanup(func() { _ = routerHost.Close() })
+	if err := nodeHost.Connect(context.Background(), peer.AddrInfo{ID: routerHost.ID(), Addrs: routerHost.Addrs()}); err != nil {
+		t.Fatalf("nodeHost.Connect: %v", err)
+	}
+	h.node.Host = nodeHost
+	h.node.authenticatedRouters = map[peer.ID]bool{routerHost.ID(): true}
+
+	rt := &GatewayRuntime{
+		mesh: &meshSession{
+			node: h.node,
+			facade: &openAIFacade{
+				localServices: func() []Service { return nil },
+				discover:      func(ctx context.Context) ([]*api.DiscoveredProvider, error) { return nil, nil },
+				viewProviders: func(model string) []modelProvider {
+					return []modelProvider{{peerID: routerHost.ID().String(), service: "vllm"}}
+				},
+				verifyPeerLabels: func(ctx context.Context, peerID, service string, required map[string]string) error {
+					return nil
+				},
+			},
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		caller []byte
+	}{
+		{name: "standing identity", caller: nil},
+		{name: "unsealed caller biscuit", caller: h.nodeBiscuit},
+	} {
+		t.Run("ResolveTargets/"+tc.name, func(t *testing.T) {
+			targets, err := rt.ResolveTargets(context.Background(), "llama-3", nil, tc.caller)
+			if err != nil {
+				t.Fatalf("ResolveTargets: %v", err)
+			}
+			if len(targets) != 1 {
+				t.Fatalf("got %d targets, want 1", len(targets))
+			}
+			mpr, ok := targets[0].Client.Transport.(*meshPeerRoundTripper)
+			if !ok {
+				t.Fatalf("transport type = %T, want *meshPeerRoundTripper", targets[0].Client.Transport)
+			}
+			if bytes.Equal(mpr.biscuit, h.nodeBiscuit) {
+				t.Fatal("ResolveTargets attached unsealed wire Biscuit to meshPeerRoundTripper")
+			}
+			if _, err := identity.AttenuateBiscuit(mpr.biscuit, &api.TaskAuthorizationRule{
+				Name:  "forged-from-inference-provider",
+				Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+			}); err == nil {
+				t.Fatal("ResolveTargets Biscuit must reject offline tar_block attenuation")
+			}
+		})
+	}
+
+	// 2. Router Biscuits (unattenuated and task-attenuated) must be rejected by
+	// both verifyLocalCallerBiscuit and ext_authz.
+	routerBiscuit, err := identity.MintBootstrapBiscuitToken(
+		h.cpPriv,
+		h.peerID,
+		api.RoleRouter,
+		time.Now().Add(time.Hour),
+		h.policyRoles,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken router: %v", err)
+	}
+	attRouterBiscuit, err := identity.AttenuateBiscuit(routerBiscuit, &api.TaskAuthorizationRule{
+		Name:  "router-task",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"mcp://github"}}},
+	})
+	if err != nil {
+		t.Fatalf("AttenuateBiscuit router: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		token []byte
+	}{
+		{name: "standing router biscuit", token: routerBiscuit},
+		{name: "attenuated router biscuit", token: attRouterBiscuit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := h.node.verifyLocalCallerBiscuit(tc.token); err == nil {
+				t.Fatalf("verifyLocalCallerBiscuit accepted %s", tc.name)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/ext_authz/mesh/mcp/github", nil)
+			req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(tc.token))
+			rec := httptest.NewRecorder()
+			handleExtAuthzHTTP(h.node, rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("ext_authz status for %s = %d, want 403", tc.name, rec.Code)
+			}
+		})
 	}
 }
 
@@ -1220,5 +1367,278 @@ func TestNodeOAuthTokenBorderJWTNeedsTrustedTransport(t *testing.T) {
 				t.Errorf("access_token %v, want the border JWT of the control plane", body["access_token"])
 			}
 		})
+	}
+}
+
+func TestMintBorderJWTRejectsRevokedCachedBiscuit(t *testing.T) {
+	h := newSTSNodeHarness(t)
+	var mints atomic.Int32
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sts/token" {
+			http.NotFound(w, r)
+			return
+		}
+		mints.Add(1)
+		respBytes, err := proto.Marshal(&api.STSTokenResponse{
+			Jwt:        "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig",
+			ExpireTime: timestamppb.New(time.Now().Add(5 * time.Minute)),
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = w.Write(respBytes)
+	}))
+	defer cp.Close()
+	if err := h.node.Store.SaveControlPlaneURL(cp.URL); err != nil {
+		t.Fatalf("SaveControlPlaneURL: %v", err)
+	}
+
+	resp, err := h.node.MintBorderJWT(context.Background(), h.nodeBiscuit, "api.github.com", "https://sts.example")
+	if err != nil {
+		t.Fatalf("initial MintBorderJWT: %v", err)
+	}
+	if resp.GetJwt() == "" || mints.Load() != 1 {
+		t.Fatalf("unexpected initial mint result: jwt=%q mints=%d", resp.GetJwt(), mints.Load())
+	}
+
+	// Second call hits the cache cleanly while unrevoked.
+	if _, err := h.node.MintBorderJWT(context.Background(), h.nodeBiscuit, "api.github.com", "https://sts.example"); err != nil {
+		t.Fatalf("cached MintBorderJWT: %v", err)
+	}
+	if mints.Load() != 1 {
+		t.Fatalf("expected cache hit, got %d mints", mints.Load())
+	}
+
+	// Revoking the Biscuit must immediately invalidate the cached border JWT.
+	if _, err := h.node.RevokeBiscuitToken(h.nodeBiscuit, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("RevokeBiscuitToken: %v", err)
+	}
+
+	if _, err := h.node.MintBorderJWT(context.Background(), h.nodeBiscuit, "api.github.com", "https://sts.example"); err == nil {
+		t.Fatal("MintBorderJWT returned cached border JWT for a revoked Biscuit")
+	}
+}
+
+type fakeCloudTokenExchanger struct {
+	token string
+	exp   time.Time
+	err   error
+}
+
+func (f *fakeCloudTokenExchanger) Exchange(_ context.Context, _ string, _ []*api.TaskAuthorizationRule) (string, time.Time, error) {
+	return f.token, f.exp, f.err
+}
+
+func TestBorderCredentialsUsesFederatedEgressExchanger(t *testing.T) {
+	h := newSTSNodeHarness(t)
+	h.node.services = NewServiceRegistry(&fakeDHT{}, 0)
+
+	rt := &GatewayRuntime{
+		mesh: &meshSession{node: h.node},
+	}
+
+	// 1. Without a matching federated egress service, Token() must fail closed
+	// rather than sending a raw Agent Mesh ES256 JWT to Vertex AI.
+	creds, err := rt.BorderCredentials(context.Background(), "us-central1-aiplatform.googleapis.com", "")
+	if err != nil {
+		t.Fatalf("BorderCredentials: %v", err)
+	}
+	if _, err := creds.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "oidc_federation") {
+		t.Fatalf("Token without federated egress = %v, want oidc_federation error", err)
+	}
+
+	// 2. With an assigned aiplatform.googleapis.com EgressService backed by a
+	// cloud federation exchanger, Token() returns the exchanged GCP access token.
+	exp := time.Now().Add(30 * time.Minute).Truncate(time.Second)
+	egressSvc := &EgressService{
+		info:      &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_EGRESS, Name: "aiplatform.googleapis.com"},
+		node:      h.node,
+		exchanger: &fakeCloudTokenExchanger{token: "federated-gcp-access-token", exp: exp},
+	}
+	if err := h.node.services.Register(context.Background(), egressSvc); err != nil {
+		t.Fatalf("Register egress: %v", err)
+	}
+	tok, err := creds.Token(context.Background())
+	if err != nil {
+		t.Fatalf("Token with federated egress: %v", err)
+	}
+	if tok.Value != "federated-gcp-access-token" || tok.Type != "Bearer" || !tok.Expiry.Equal(exp) {
+		t.Fatalf("got token %+v, want federated GCP access token", tok)
+	}
+}
+
+func TestExtAuthz_Round3SecurityInvariants(t *testing.T) {
+	h := newSTSNodeHarness(t)
+	if h.node.services == nil {
+		h.node.services = NewServiceRegistry(&fakeDHT{}, 0)
+	}
+
+	// Register a local MCP service and a local EgressService (without exchanger).
+	mcpSvc := &MCPService{baseService: baseService{
+		info:    &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_MCP, Name: "github"},
+		backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: "http://127.0.0.1:9090"},
+	}}
+	if err := h.node.services.Register(context.Background(), mcpSvc); err != nil {
+		t.Fatalf("Register mcp: %v", err)
+	}
+	egressSvc, err := newEgressServiceForNode(h.node, &api.EgressDestination{
+		Name:      "api.github.com",
+		TargetUrl: "https://api.github.com",
+	}, "")
+	if err != nil {
+		t.Fatalf("newEgressServiceForNode: %v", err)
+	}
+	t.Cleanup(func() { _ = egressSvc.Teardown() })
+	if err := h.node.services.Register(context.Background(), egressSvc); err != nil {
+		t.Fatalf("Register egress: %v", err)
+	}
+
+	taskBiscuit, err := identity.AttenuateBiscuit(h.nodeBiscuit, &api.TaskAuthorizationRule{
+		Name: "t1",
+		Rules: []*api.TaskRule{
+			{AllowedServices: []string{"mcp://github", "egress://api.github.com"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AttenuateBiscuit: %v", err)
+	}
+	hdrs := map[string]string{
+		"authorization": "Bearer " + base64.StdEncoding.EncodeToString(taskBiscuit),
+	}
+
+	// R3-C01-04: unsafe paths (.., %2e%2e, //, \) are rejected with 400.
+	for _, badPath := range []string{
+		"/egress/api.github.com/public/../admin",
+		"/egress/api.github.com/public/%2e%2e/admin",
+		"/egress/api.github.com//public",
+		"/egress/api.github.com/public\\admin",
+	} {
+		res := evaluateExtAuthz(context.Background(), h.node, extAuthzCheckInput{
+			Method:  http.MethodGet,
+			Path:    badPath,
+			Headers: hdrs,
+		})
+		if res.Allowed || res.HTTPStatus != http.StatusBadRequest {
+			t.Errorf("path %q: got allowed=%v status=%d, want 400", badPath, res.Allowed, res.HTTPStatus)
+		}
+	}
+
+	// R3-S10-03: conflicting X-Mesh-Target-Service is denied when host/path resolves to a registered service.
+	conflictHdrs := map[string]string{
+		"authorization":         hdrs["authorization"],
+		"x-mesh-target-service": "egress://api.github.com",
+	}
+	resConflict := evaluateExtAuthz(context.Background(), h.node, extAuthzCheckInput{
+		Method:  http.MethodPost,
+		Path:    "/mcp/github",
+		Headers: conflictHdrs,
+	})
+	if resConflict.Allowed {
+		t.Fatalf("conflicting X-Mesh-Target-Service must be denied, got allowed")
+	}
+
+	// R3-S10-01: local mcp:// omits X-Mesh-Biscuit and strips caller auth; local egress:// strips all provenance;
+	// /mesh/{peer}/... stamps a sealed X-Mesh-Biscuit.
+	resMCP := evaluateExtAuthz(context.Background(), h.node, extAuthzCheckInput{
+		Method:  http.MethodPost,
+		Path:    "/mcp/github",
+		Headers: hdrs,
+	})
+	if !resMCP.Allowed {
+		t.Fatalf("mcp://github denied: %s", resMCP.Message)
+	}
+	if resMCP.ResponseHeaders[api.HeaderMeshBiscuit] != "" {
+		t.Errorf("local mcp:// must not stamp X-Mesh-Biscuit")
+	}
+	if !resMCP.StripCallerAuth {
+		t.Errorf("local mcp:// must set StripCallerAuth=true")
+	}
+
+	resEgress := evaluateExtAuthz(context.Background(), h.node, extAuthzCheckInput{
+		Method:  http.MethodGet,
+		Path:    "/egress/api.github.com/repos/acme/public/readme",
+		Headers: hdrs,
+	})
+	if !resEgress.Allowed {
+		t.Fatalf("egress://api.github.com denied: %s", resEgress.Message)
+	}
+	if resEgress.ResponseHeaders[api.HeaderMeshBiscuit] != "" || resEgress.ResponseHeaders[api.HeaderMeshPrincipal] != "" {
+		t.Errorf("local egress:// must strip X-Mesh-Biscuit and provenance headers, got %v", resEgress.ResponseHeaders)
+	}
+	if !resEgress.StripCallerAuth {
+		t.Errorf("local egress:// must set StripCallerAuth=true")
+	}
+
+	localPID, _ := h.node.localPeerID()
+	resMesh := evaluateExtAuthz(context.Background(), h.node, extAuthzCheckInput{
+		Method:  http.MethodPost,
+		Path:    "/mesh/" + localPID.String() + "/mcp/github",
+		Headers: hdrs,
+	})
+	if !resMesh.Allowed {
+		t.Fatalf("/mesh/ route denied: %s", resMesh.Message)
+	}
+	b64 := resMesh.ResponseHeaders[api.HeaderMeshBiscuit]
+	if b64 == "" {
+		t.Fatalf("/mesh/ route must stamp X-Mesh-Biscuit")
+	}
+	rawStamped, decErr := base64.StdEncoding.DecodeString(b64)
+	if decErr != nil {
+		t.Fatalf("decode stamped biscuit: %v", decErr)
+	}
+	if _, attErr := identity.AttenuateBiscuit(rawStamped, &api.TaskAuthorizationRule{
+		Name:  "forged",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+	}); attErr == nil {
+		t.Fatalf("stamped X-Mesh-Biscuit on /mesh/ route must be sealed")
+	}
+}
+
+func TestOAuthRevoke_RejectsUnauthenticatedSealedOrRouterBiscuit(t *testing.T) {
+	h := newSTSNodeHarness(t)
+	sealedNode := h.node.GetSealedIdentity()
+
+	// Unauthenticated TCP request with sealed biscuit -> 401.
+	form := url.Values{"token": {base64.StdEncoding.EncodeToString(sealedNode)}}
+	req := httptest.NewRequest(http.MethodPost, "/oauth/revoke", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.RemoteAddr = "127.0.0.1:43210"
+	rec := httptest.NewRecorder()
+	handleNodeOAuthRevoke(h.node, "api-secret", rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated sealed revoke status = %d, want 401", rec.Code)
+	}
+
+	// Unauthenticated TCP request with unsealed Task Biscuit -> 200 (RFC 7009 flow).
+	taskBiscuit, err := identity.AttenuateBiscuit(h.nodeBiscuit, &api.TaskAuthorizationRule{
+		Name:  "revoke-me",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"mcp://echo"}}},
+	})
+	if err != nil {
+		t.Fatalf("AttenuateBiscuit: %v", err)
+	}
+	taskForm := url.Values{"token": {base64.StdEncoding.EncodeToString(taskBiscuit)}}
+	reqTask := httptest.NewRequest(http.MethodPost, "/oauth/revoke", strings.NewReader(taskForm.Encode()))
+	reqTask.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqTask.RemoteAddr = "127.0.0.1:43210"
+	recTask := httptest.NewRecorder()
+	handleNodeOAuthRevoke(h.node, "api-secret", recTask, reqTask)
+	if recTask.Code != http.StatusOK {
+		t.Fatalf("unauthenticated unsealed task revoke status = %d, want 200 (body=%s)", recTask.Code, recTask.Body.String())
+	}
+
+	// R3-S10-07: authenticateSidecarCaller rejects invalid/revoked mesh credential even on local socket.
+	reqBadCred := httptest.NewRequest(http.MethodPost, "/oauth/token", nil)
+	reqBadCred = reqBadCred.WithContext(context.WithValue(reqBadCred.Context(), localSocketContextKey{}, true))
+	reqBadCred.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(taskBiscuit))
+	if _, ok := authenticateSidecarCaller(h.node, "api-secret", reqBadCred); ok {
+		t.Fatalf("authenticateSidecarCaller must reject revoked mesh credential on socket")
+	}
+	reqNoCred := httptest.NewRequest(http.MethodPost, "/oauth/token", nil)
+	reqNoCred = reqNoCred.WithContext(context.WithValue(reqNoCred.Context(), localSocketContextKey{}, true))
+	if _, ok := authenticateSidecarCaller(h.node, "api-secret", reqNoCred); !ok {
+		t.Fatalf("authenticateSidecarCaller must still accept unauthenticated socket request with no mesh credential")
 	}
 }

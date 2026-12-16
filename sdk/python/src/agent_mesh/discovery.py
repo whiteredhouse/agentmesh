@@ -17,8 +17,7 @@
 routers it holds over /mesh/directory/1.0.0, one DirectoryRequest per
 stream, one DirectoryResponse back. A request goes to one held router and
 to the next when it fails. The routers run the lookup across their own DHT.
-A key is the sha256 multihash of "mesh:service:<type>[:<name>]" for a
-service and of "mesh:peer:<peer_id>" for a member."""
+A key is the sha256 multihash of "mesh:service:<type>[:<name>]"."""
 
 from __future__ import annotations
 
@@ -36,14 +35,14 @@ from libp2p.utils.varint import encode_varint_prefixed
 
 from ._proto import agentmesh_pb2 as pb
 from .auth import read_bounded_varint_prefixed_bytes
-from .host import open_stream
+from .host import close_stream_shielded, open_stream
 
 logger = logging.getLogger("agent_mesh")
 
 # api.DirectoryProtocolID.
 DIRECTORY_PROTOCOL = TProtocol("/mesh/directory/1.0.0")
 
-ServiceType = Literal["mcp", "inference", "a2a", "egress"]
+ServiceType = Literal["mcp", "inference", "a2a", "egress", "acp"]
 
 _REQUEST_TIMEOUT = 10.0
 MAX_DIRECTORY_MESSAGE_BYTES = 64 * 1024
@@ -76,17 +75,12 @@ def service_key(service_type: ServiceType, name: str | None = None) -> bytes:
     return _key(":".join(parts))
 
 
-def peer_key(peer_id: ID) -> bytes:
-    """The directory key a member announces where it is reached under (api.PeerKey)."""
-    return _key(f"mesh:peer:{peer_id}")
-
-
 def parse_service_target(target: str) -> tuple[str, str]:
     """Splits "mcp://calculator" into ("mcp", "calculator"); "" is the node's own catalog."""
     if target == "":
         return "", ""
     scheme, sep, name = target.partition("://")
-    if not sep or scheme not in ("mcp", "inference", "a2a", "egress") or not name:
+    if not sep or scheme not in ("mcp", "inference", "a2a", "egress", "acp") or not name:
         raise ValueError(f"service target must look like mcp://<name>, got {target!r}")
     return scheme, name
 
@@ -99,18 +93,17 @@ async def _ask(host: IHost, router: ID, req: pb.DirectoryRequest) -> pb.Director
             await stream.write(encode_varint_prefixed(req.SerializeToString()))
             resp = pb.DirectoryResponse.FromString(await read_bounded_varint_prefixed_bytes(stream, MAX_DIRECTORY_MESSAGE_BYTES))
     finally:
-        await stream.close()
+        await close_stream_shielded(stream, context=f"directory stream to router {router}")
     if resp.error:
         raise DirectoryError(resp.error)
     return resp
 
 
 async def request(host: IHost, routers: Iterable[ID], req: pb.DirectoryRequest) -> pb.DirectoryResponse:
-    """Sends req to the held routers in turn until one answers. A router that
-    is restarting costs the request a timeout, not an answer. A lookup one
-    router answers with nothing is put to the next as well: a router cut off
-    from the routers closest to the key answers from what it can reach."""
-    lookup = req.WhichOneof("request") in ("find_providers", "find_peer")
+    """Sends a lookup to the held routers in turn until one answers. A router
+    that is restarting costs the request a timeout, not an answer. A lookup
+    one router answers with nothing is put to the next as well: a router cut
+    off from the routers closest to the key answers from what it can reach."""
     last: Exception | None = None
     asked = 0
     empty: pb.DirectoryResponse | None = None
@@ -122,7 +115,7 @@ async def request(host: IHost, routers: Iterable[ID], req: pb.DirectoryRequest) 
             last = err
             logger.warning("directory: request through router %s failed: %s", router, err)
             continue
-        if lookup and not resp.providers and not resp.HasField("peer"):
+        if not resp.providers and not resp.HasField("peer"):
             empty = resp
             continue
         return resp
@@ -133,23 +126,13 @@ async def request(host: IHost, routers: Iterable[ID], req: pb.DirectoryRequest) 
     raise DirectoryError(f"no held router answered: {last}")
 
 
-async def provide(host: IHost, routers: Iterable[ID], key: bytes, addrs: Iterable[multiaddr.Multiaddr]) -> None:
-    """Announces this member as a provider of key, reached at addrs, to a
-    held router; the router keeps the record and places it on the routers
-    closest to the key."""
-    req = pb.DirectoryRequest(provide=pb.DirectoryProvide(key=key, addrs=[str(a) for a in addrs]))
-    await request(host, routers, req)
-
-
-async def withdraw(host: IHost, routers: Iterable[ID], key: bytes) -> None:
-    """Removes this member's record under key from the held router and from
-    the routers it was placed on."""
-    await request(host, routers, pb.DirectoryRequest(withdraw=pb.DirectoryWithdraw(key=key)))
-
-
 async def find_providers(host: IHost, routers: Iterable[ID], key: bytes, limit: int = DEFAULT_LIMIT) -> list[DiscoveredProvider]:
     """Who provides key, up to limit, with their addresses; empty when nobody does."""
-    req = pb.DirectoryRequest(find_providers=pb.DirectoryFindProviders(key=key, limit=max(limit, 1)))
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= 0xFFFFFFFF:
+        raise ValueError("directory provider limit must be an unsigned 32-bit integer")
+    if limit == 0:
+        return []
+    req = pb.DirectoryRequest(find_providers=pb.DirectoryFindProviders(key=key, limit=limit))
     resp = await request(host, routers, req)
     found: dict[str, DiscoveredProvider] = {}
     self_id = str(host.get_id())

@@ -7,38 +7,42 @@
 .git
 .gitignore
 
-# Local control-plane / node state and credentials
-*.db
-*.db-wal
-*.db-shm
-*.key
-*.pem
-*.p12
-*.jks
-*.keystore
-admin-token
-join-token
-policies.*
-.env
-.env.*
-mobile/logcat.txt
+# Local control-plane / node state and credentials (recursive across all subdirs)
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.key
+**/*.pem
+**/*.p12
+**/*.jks
+**/*.keystore
+**/admin-token
+**/join-token
+**/api-token
+**/policies.*
+**/.env
+**/.env.*
+**/key.properties
+**/google-services.json
+.agentmesh-one/
 
-# Build outputs and caches
+# Build outputs, docs site, and caches
 bin/
 dist/
+site/
 **/node_modules/
 **/__pycache__/
 **/.pytest_cache/
 .worktrees/
 **/.venv/
-*.test
-*.out
-coverage.*
-mobile/agentmesh-node-app/build/
+**/*.test
+**/*.out
+**/coverage.*
 sdk/js/build/
+mobile/android/.gradle/
+mobile/android/.kotlin/
+mobile/android/**/build/
 internal/webapp/public/sdk/
-site/public/
-site/resources/
 rootfs.ext4
 rootfs.tar
 

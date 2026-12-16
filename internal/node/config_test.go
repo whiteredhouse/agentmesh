@@ -338,11 +338,10 @@ func TestCompleteNodeConfig(t *testing.T) {
 	}
 }
 
-// A backend credential may not be written into agentmesh-node.yaml: the file is
+// A backend credential may not be written into a node config: the file is
 // copied, committed and rendered into ConfigMaps. It comes from
-// target_auth_path instead. An in-memory config (the mobile FFI, which
-// passes a per-launch token that is never written) is not held to this.
-func TestBackendCredentialRefusedInConfigFileOnly(t *testing.T) {
+// target_auth_path instead.
+func TestBackendCredentialRefusedInConfig(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agentmesh-node.yaml")
 	inline := `version: v1alpha1
@@ -360,6 +359,9 @@ services:
 	}
 	if strings.Contains(err.Error(), "s3cret") {
 		t.Errorf("the refusal must not echo the credential: %v", err)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("the refusal must name the config file %s: %v", path, err)
 	}
 
 	viaFile := `version: v1alpha1
@@ -381,9 +383,9 @@ services:
 	}
 
 	if _, err := CompleteNodeConfig(api.NodeConfig{
-		Services: []api.ServiceConfig{{Type: "mcp", Name: "sensors", TargetURL: "http://:launch-token@127.0.0.1:41225"}},
-	}); err != nil {
-		t.Errorf("an in-memory config with a per-launch credential must be accepted: %v", err)
+		Services: []api.ServiceConfig{{Type: "mcp", Name: "sensors", TargetURL: "http://:s3cret@127.0.0.1:9090"}},
+	}); err == nil {
+		t.Error("a credential inside target_url in a config built in memory must be refused")
 	}
 }
 
@@ -446,4 +448,46 @@ egress:
 			t.Error("require_labels misspelled as required_labels must fail the strict schema")
 		}
 	})
+}
+
+func TestMDMManagedPolicyTemplate(t *testing.T) {
+	path := filepath.Join("..", "..", "deploy", "mdm", "managed-policy.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading %s: %v", path, err)
+	}
+	mp, err := ParseManagedPolicy(raw, path)
+	if err != nil {
+		t.Fatalf("ParseManagedPolicy(%s) failed: %v", path, err)
+	}
+	if mp == nil {
+		t.Fatal("expected non-nil ManagedPolicy from deploy/mdm/managed-policy.yaml")
+	}
+	if mp.LockedMode != "mesh" {
+		t.Errorf("LockedMode = %q, want mesh", mp.LockedMode)
+	}
+	if !mp.ForbidMeshDetach || !mp.ForbidStaticLocalAPIKeys {
+		t.Errorf("expected ForbidMeshDetach and ForbidStaticLocalAPIKeys enabled in MDM template: %+v", mp)
+	}
+}
+
+func TestLoadNodeConfigRejectsNonFiniteUsagePricing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{"NaN input rate", "version: v1alpha1\ngateway:\n  usage:\n    pricing:\n      gpt-4o:\n        input_per_million: .nan\n"},
+		{"Inf output rate", "version: v1alpha1\ngateway:\n  usage:\n    pricing:\n      gpt-4o:\n        output_per_million: .inf\n"},
+		{"negative cache rate", "version: v1alpha1\ngateway:\n  usage:\n    pricing:\n      gpt-4o:\n        cache_read_per_million: -1.0\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "node.yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if _, err := LoadNodeConfig(p); err == nil {
+				t.Fatalf("LoadNodeConfig(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
 }

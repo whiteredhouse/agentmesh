@@ -21,9 +21,12 @@ import (
 	"testing"
 	"time"
 
+	golog "github.com/ipfs/go-log/v2"
+
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/logging"
 	"github.com/google/agentmesh/internal/storage"
 )
 
@@ -298,5 +301,111 @@ func TestGCExpiredNodesDefaultsRetention(t *testing.T) {
 	}
 	if len(nodes) != 1 || nodes[0].PeerID != "recent" {
 		t.Fatalf("after a sweep with the default retention got %+v, want only recent", nodes)
+	}
+}
+
+// listHookStore runs afterList once, after ListNodes has read the table and
+// before its caller sees the result.
+type listHookStore struct {
+	storage.Store
+	afterList func()
+}
+
+func (s *listHookStore) ListNodes(ctx context.Context, filter storage.NodeFilter) ([]storage.EnrolledNode, error) {
+	nodes, err := s.Store.ListNodes(ctx, filter)
+	if hook := s.afterList; hook != nil {
+		s.afterList = nil
+		hook()
+	}
+	return nodes, err
+}
+
+// A node whose session lapsed enrolls again and reports its services while
+// the sweep is between listing the admitted nodes and pruning: its new
+// report belongs to an admitted node and must survive the sweep, which only
+// forgets the reports it saw before it listed.
+func TestPruneCatalogKeepsAReportWrittenDuringTheSweep(t *testing.T) {
+	base := newMetricsTestStore(t)
+	store := &listHookStore{Store: base}
+	ctx := context.Background()
+	now := time.Now()
+	enroll := func(id string, expiresAt time.Time) {
+		t.Helper()
+		if err := base.EnrollNode(ctx, &storage.EnrolledNode{
+			PeerID: id, PublicKey: []byte("pub"), Biscuit: []byte("b"), Role: api.RoleNode,
+			EnrollmentType: "OIDC", EnrolledAt: now.Add(-time.Hour), ExpiresAt: expiresAt,
+		}); err != nil {
+			t.Fatalf("enroll %s: %v", id, err)
+		}
+	}
+	enroll("lapsed", now.Add(-time.Minute))
+
+	srv, err := NewServer(Options{DriverName: "sqlite", DataSourceName: "unused", OIDCIssuer: "https://issuer"}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	srv.catalog["lapsed"] = nodeCatalogEntry{ReportedAt: now.Add(-time.Hour)}
+	srv.catalog["gone"] = nodeCatalogEntry{ReportedAt: now.Add(-time.Hour)}
+
+	fresh := now.Add(time.Second)
+	store.afterList = func() {
+		enroll("lapsed", now.Add(time.Hour))
+		srv.catalogMu.Lock()
+		srv.catalog["lapsed"] = nodeCatalogEntry{ReportedAt: fresh}
+		srv.catalogMu.Unlock()
+	}
+
+	srv.pruneCatalog(now)
+
+	snap := srv.catalogSnapshot()
+	if entry, ok := snap["lapsed"]; !ok || !entry.ReportedAt.Equal(fresh) {
+		t.Fatalf("report of the re-admitted node after the sweep: present=%v reported_at=%s, want the report written at %s", ok, entry.ReportedAt, fresh)
+	}
+	if _, ok := snap["gone"]; ok {
+		t.Fatal("the sweep kept the report of a node that is not enrolled")
+	}
+}
+
+// A report evicted while the sweep runs (a ban drops it at once) is gone
+// before the sweep gets to it, so the sweep does not count it as one it
+// dropped.
+func TestPruneCatalogCountsOnlyTheReportsItDrops(t *testing.T) {
+	prev := golog.GetConfig()
+	logging.Setup(logging.Options{RingBuffer: true})
+	t.Cleanup(func() { golog.SetupLogging(prev) })
+	store := &listHookStore{Store: newMetricsTestStore(t)}
+	now := time.Now()
+	srv, err := NewServer(Options{DriverName: "sqlite", DataSourceName: "unused", OIDCIssuer: "https://issuer"}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	srv.catalog["gone"] = nodeCatalogEntry{ReportedAt: now.Add(-time.Hour)}
+	srv.catalog["banned"] = nodeCatalogEntry{ReportedAt: now.Add(-time.Hour)}
+	store.afterList = func() {
+		srv.catalogMu.Lock()
+		delete(srv.catalog, "banned")
+		srv.catalogMu.Unlock()
+	}
+
+	// The ring buffer is shared by the process: only lines this sweep wrote count.
+	earlier := make(map[string]bool)
+	for _, line := range logging.RecentLogs() {
+		earlier[line] = true
+	}
+	srv.pruneCatalog(now)
+
+	var summaries []string
+	for _, line := range logging.RecentLogs() {
+		if !earlier[line] && strings.Contains(line, "service reports of nodes no longer admitted") {
+			summaries = append(summaries, line)
+		}
+	}
+	if len(summaries) != 1 || !strings.Contains(summaries[0], `"dropped": 1,`) {
+		t.Fatalf("sweep summary lines %q, want one that counts the 1 report the sweep dropped", summaries)
+	}
+	if n := len(srv.catalogSnapshot()); n != 0 {
+		t.Fatalf("catalog after the sweep has %d entries, want 0", n)
 	}
 }

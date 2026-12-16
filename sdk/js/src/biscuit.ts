@@ -69,12 +69,23 @@ export class BiscuitVerificationError extends Error {
   }
 }
 
+/**
+ * Reports that the supplied bytes are not a serialized Biscuit token.
+ * Callers that seal real credentials before placing them on a P2P wire
+ * distinguish this from a real sealing failure so synthetic non-Biscuit stubs
+ * in unit tests remain distinguishable while real Biscuits fail closed.
+ */
+export class NotABiscuitError extends BiscuitVerificationError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "NotABiscuitError";
+  }
+}
+
 /** What a verified peer biscuit says about its holder. */
 export interface VerifiedBiscuit {
-  /** The peer the token is bound to (its node() or actor_node()/client_peer_id() fact). */
+  /** The peer the token is bound to (its node() fact). */
   peerId: string;
-  /** The origin node channel when the token is a delegated session biscuit (actor_node()). */
-  actorNode?: string;
   /** When the token lapses; the minimum of authority expiration() and any tar_block expire_time. */
   expiration: Date;
   /** The trusted key that verified the signature. */
@@ -100,6 +111,22 @@ function describe(err: unknown): string {
 
 type QueriedFact = { terms(): unknown[] };
 
+function isAlreadySealedError(err: unknown): boolean {
+  if (err === "AlreadySealed") {
+    return true;
+  }
+  const text = describe(err).toLowerCase();
+  return text.includes("alreadysealed") || text.includes("already sealed");
+}
+
+function isDeserializationError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) {
+    return false;
+  }
+  const format = (err as { Format?: unknown }).Format;
+  return typeof format === "object" && format !== null && "DeserializationError" in (format as Record<string, unknown>);
+}
+
 function parseWithTrustedKeys(
   wasm: BiscuitWasm,
   biscuitBytes: Uint8Array,
@@ -108,9 +135,13 @@ function parseWithTrustedKeys(
   if (trustedKeys.length === 0) {
     throw new BiscuitVerificationError("no trusted control plane key to verify against");
   }
+  if (biscuitBytes.length === 0) {
+    throw new NotABiscuitError("biscuit is empty");
+  }
   let token: ReturnType<BiscuitWasm["Biscuit"]["fromBytes"]> | undefined;
   let verifyingKey: Uint8Array | undefined;
   let lastErr: unknown;
+  let allDeserialization = true;
   for (const key of trustedKeys) {
     try {
       token = wasm.Biscuit.fromBytes(biscuitBytes, wasm.PublicKey.fromBytes(key, wasm.SignatureAlgorithm.Ed25519));
@@ -118,9 +149,15 @@ function parseWithTrustedKeys(
       break;
     } catch (err) {
       lastErr = err;
+      if (!isDeserializationError(err)) {
+        allDeserialization = false;
+      }
     }
   }
   if (!token || !verifyingKey) {
+    if (allDeserialization) {
+      throw new NotABiscuitError(`not a serialized biscuit: ${describe(lastErr)}`);
+    }
     throw new BiscuitVerificationError(`biscuit is not signed by a trusted control plane key: ${describe(lastErr)}`);
   }
   return { token, verifyingKey };
@@ -147,19 +184,14 @@ function extractTARChain(token: ReturnType<BiscuitWasm["Biscuit"]["fromBytes"]>)
 /**
  * Verifies a biscuit received from expectedPeerId over an authenticated
  * connection. Every trusted key is tried, so a token minted under a
- * retiring key still verifies during rotation.
- *
- * By default (peer handshakes on /mesh/auth/1.0.0), the authority block must
- * carry node(expectedPeerId). When allowDelegated is true (request tokens in
- * authorizeCaller), the authority block may alternatively carry both
- * actor_node(expectedPeerId) and client_peer_id(expectedPeerId) without node().
+ * retiring key still verifies during rotation. The authority block must
+ * carry node(expectedPeerId).
  */
 export async function verifyPeerBiscuit(
   biscuitBytes: Uint8Array,
   expectedPeerId: string,
   trustedKeys: Uint8Array[],
   now: Date = new Date(),
-  options?: { allowDelegated?: boolean },
 ): Promise<VerifiedBiscuit> {
   const wasm = await loadBiscuit();
   const { token, verifyingKey } = parseWithTrustedKeys(wasm, biscuitBytes, trustedKeys);
@@ -179,15 +211,7 @@ export async function verifyPeerBiscuit(
   const query = (rule: string) => withinLimits(() => authorizer.queryWithLimits(wasm.Rule.fromString(rule), AUTHORIZER_LIMITS) as QueriedFact[]);
   const strings = (facts: QueriedFact[]) => facts.map((f) => f.terms()[0]).filter((t): t is string => typeof t === "string");
 
-  const bound = strings(query("p($p) <- node($p)"));
-  const actorNodes = strings(query("a($a) <- actor_node($a)"));
-  const clientPeers = strings(query("c($c) <- client_peer_id($c)"));
-  const isBoundNode = bound.includes(expectedPeerId);
-  const isBoundDelegated =
-    options?.allowDelegated === true &&
-    actorNodes.includes(expectedPeerId) &&
-    clientPeers.includes(expectedPeerId);
-  if (!isBoundNode && !isBoundDelegated) {
+  if (!strings(query("p($p) <- node($p)")).includes(expectedPeerId)) {
     throw new BiscuitVerificationError(`biscuit is not bound to peer ${expectedPeerId}`);
   }
 
@@ -215,7 +239,6 @@ export async function verifyPeerBiscuit(
 
   return {
     peerId: expectedPeerId,
-    ...(actorNodes[0] !== undefined ? { actorNode: actorNodes[0] } : {}),
     expiration,
     verifyingKey,
     roles: strings(query("r($r) <- role($r)")),
@@ -264,6 +287,26 @@ export async function sealBiscuit(biscuitBytes: Uint8Array, trustedKeys: Uint8Ar
     return token.sealToken().toBytes();
   } catch (err) {
     throw new BiscuitVerificationError(`failed to seal biscuit: ${describe(err)}`);
+  }
+}
+
+/**
+ * Seals a Biscuit token idempotently before placing it on a P2P wire surface
+ * so a remote peer cannot append tar_block attenuations offline. Already-sealed
+ * Biscuits are returned as a copy without error, matching Go's
+ * identity.SealBiscuitForWire.
+ */
+export async function sealBiscuitForWire(biscuitBytes: Uint8Array, trustedKeys: Uint8Array[]): Promise<Uint8Array> {
+  const wasm = await loadBiscuit();
+  const { token } = parseWithTrustedKeys(wasm, biscuitBytes, trustedKeys);
+  extractTARChain(token);
+  try {
+    return token.sealToken().toBytes();
+  } catch (err) {
+    if (isAlreadySealedError(err)) {
+      return biscuitBytes.slice();
+    }
+    throw new BiscuitVerificationError(`failed to seal biscuit for wire: ${describe(err)}`);
   }
 }
 

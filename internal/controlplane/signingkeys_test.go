@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/storage"
 	"google.golang.org/protobuf/proto"
@@ -137,6 +138,40 @@ func TestLoadOperatorSigningKeys(t *testing.T) {
 		_, err := loadOperatorSigningKeys(writeKeyFile(t, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1}})))
 		if err == nil || !strings.Contains(err.Error(), "unsupported PEM block") {
 			t.Fatalf("err = %v, want unsupported PEM block", err)
+		}
+	})
+
+	// pem.Decode skips a block whose body does not decode and returns the
+	// next one; the file must be refused, not loaded with the next key
+	// signing in place of the damaged one.
+	t.Run("damaged block is refused", func(t *testing.T) {
+		damaged := pemPKCS8(t, edA)
+		damaged[strings.IndexByte(string(damaged), '\n')+5] = '*'
+		keys, err := loadOperatorSigningKeys(writeKeyFile(t, damaged, pemPKCS8(t, edB), pemPKCS8(t, ecA)))
+		if err == nil {
+			t.Fatalf("loadOperatorSigningKeys loaded %d Ed25519 key(s) from a file whose first block is damaged, want a refusal", len(keys.ed25519))
+		}
+		if !strings.Contains(err.Error(), "do not decode") {
+			t.Fatalf("err = %v, want a refusal naming the blocks that do not decode", err)
+		}
+	})
+
+	t.Run("damaged BEGIN line is refused", func(t *testing.T) {
+		damaged := pemPKCS8(t, edA)[1:] // "----BEGIN PRIVATE KEY-----"
+		keys, err := loadOperatorSigningKeys(writeKeyFile(t, damaged, pemPKCS8(t, edB), pemPKCS8(t, ecA)))
+		if err == nil {
+			t.Fatalf("loadOperatorSigningKeys loaded %d Ed25519 key(s) from a file whose first BEGIN line is damaged, want a refusal", len(keys.ed25519))
+		}
+		if !strings.Contains(err.Error(), "do not decode") {
+			t.Fatalf("err = %v, want a refusal naming the blocks that do not decode", err)
+		}
+	})
+
+	t.Run("truncated block is refused", func(t *testing.T) {
+		whole := pemPKCS8(t, edB)
+		_, err := loadOperatorSigningKeys(writeKeyFile(t, pemPKCS8(t, edA), pemPKCS8(t, ecA), whole[:len(whole)/2]))
+		if err == nil || !strings.Contains(err.Error(), "do not decode") {
+			t.Fatalf("err = %v, want a refusal naming the blocks that do not decode", err)
 		}
 	})
 
@@ -574,5 +609,37 @@ func TestOperatorSigningKeysReload(t *testing.T) {
 	}
 	if !current.Equal(pub(v2)) {
 		t.Fatalf("signing key after dropping v1 = %s, want %s (v2)", keyFingerprint(current), keyFingerprint(pub(v2)))
+	}
+
+	// Rotating the ES256 key must invalidate LocalES256Signer immediately so
+	// newly signed border JWTs use the new kid without waiting for oidcKeyCacheTTL.
+	ec2 := newP256(t)
+	ec2Pub, err := ec2.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("ec2 public key bytes: %v", err)
+	}
+	wantKid := es256Kid(ec2Pub)
+	if err := os.WriteFile(path, append(pemPKCS8(t, v2), pemPKCS8(t, ec2)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Concurrent ReloadOperatorSigningKeys calls must serialize cleanly under -race.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ReloadOperatorSigningKeys()
+	}()
+	srv.ReloadOperatorSigningKeys()
+	<-done
+
+	signed, err := srv.oidcSigner.SignJWT(ctx, jwt.MapClaims{"sub": "alice", "exp": time.Now().Add(time.Minute).Unix()})
+	if err != nil {
+		t.Fatalf("SignJWT after ES256 hot-reload: %v", err)
+	}
+	parsed, _, err := jwt.NewParser().ParseUnverified(signed, jwt.MapClaims{})
+	if err != nil {
+		t.Fatalf("ParseUnverified: %v", err)
+	}
+	if gotKid, _ := parsed.Header["kid"].(string); gotKid != wantKid {
+		t.Fatalf("JWT kid immediately after ES256 hot-reload = %q, want %q", gotKid, wantKid)
 	}
 }

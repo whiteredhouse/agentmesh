@@ -14,6 +14,11 @@
 
 package api
 
+import (
+	"maps"
+	"slices"
+)
+
 const (
 	// SystemAuthenticated is a special member string representing any authenticated user.
 	SystemAuthenticated = "mesh:system:authenticated"
@@ -48,7 +53,8 @@ type ServiceConfig struct {
 	Metadata ServiceMetadata `yaml:"metadata,omitempty"`
 }
 
-// NodeConfig defines the optional attenuation rules and static services for a specific Agent Mesh Node.
+// NodeConfig defines the optional attenuation rules, static services, gateway
+// proxy configuration, and workspace routing rules for an Agent Mesh Node.
 type NodeConfig struct {
 	Version     string          `yaml:"version"`
 	Attenuation Attenuation     `yaml:"attenuation"`
@@ -56,8 +62,158 @@ type NodeConfig struct {
 	// Labels is what this node is, attested at enrollment; Egress is what it
 	// demands of the peers it talks to. Adjacent because they are read
 	// together and mean opposite directions.
-	Labels map[string]string `yaml:"labels,omitempty"`
-	Egress Egress            `yaml:"egress"`
+	Labels     map[string]string `yaml:"labels,omitempty"`
+	Egress     Egress            `yaml:"egress"`
+	Gateway    GatewayConfig     `yaml:"gateway,omitempty"`
+	Workspaces []WorkspaceRule   `yaml:"workspaces,omitempty"`
+	ACP        ACPConfig         `yaml:"acp,omitempty"`
+}
+
+// ACPConfig configures the local Agent Client Protocol (ACP) coding-agent
+// supervisor hosted inside agentmesh-node. Deny by default: AllowedRoots must
+// be explicitly configured before remote sessions can spawn.
+type ACPConfig struct {
+	Enabled             bool                   `yaml:"enabled,omitempty"`
+	ServiceName         string                 `yaml:"service_name,omitempty"`
+	AllowedRoots        []string               `yaml:"allowed_roots,omitempty"`
+	AllowedPrincipals   []string               `yaml:"allowed_principals,omitempty"`
+	RequirePairCode     bool                   `yaml:"require_pair_code,omitempty"`
+	DefaultGatewayMode  string                 `yaml:"default_gateway_mode,omitempty"`
+	AllowRemoteMCPTools bool                   `yaml:"allow_remote_mcp_tools,omitempty"`
+	WebAppURL           string                 `yaml:"webapp_url,omitempty"`
+	AutoDetectAgents    *bool                  `yaml:"auto_detect_agents,omitempty"`
+	Agents              []ACPAgentConfig       `yaml:"agents,omitempty"`
+	MaxSessions         int                    `yaml:"max_sessions,omitempty"`
+	MaxEventsPerSession int                    `yaml:"max_events_per_session,omitempty"`
+	Notifications       ACPNotificationsConfig `yaml:"notifications,omitempty"`
+}
+
+// ACPAgentConfig declares a custom or overridden ACP coding-agent command.
+type ACPAgentConfig struct {
+	ID      string            `yaml:"id"`
+	Name    string            `yaml:"name,omitempty"`
+	Command []string          `yaml:"command"`
+	Env     map[string]string `yaml:"env,omitempty"`
+}
+
+// ACPNotificationsConfig configures strictly content-free wake-up push
+// notifications when an ACP agent pauses on session/request_permission.
+// Auth tokens are referenced by file path only, never stored inline in YAML.
+type ACPNotificationsConfig struct {
+	NtfyURL          string `yaml:"ntfy_url,omitempty"`
+	NtfyTokenPath    string `yaml:"ntfy_token_path,omitempty"`
+	WebhookURL       string `yaml:"webhook_url,omitempty"`
+	WebhookTokenPath string `yaml:"webhook_token_path,omitempty"`
+	MinInterval      string `yaml:"min_interval,omitempty"`
+}
+
+// WorkspaceRule binds a directory path glob (for example "~/work/**") to a
+// default trust-zone mode and optional routing preference. Workspace rules live
+// in the operator's config or OS managed policy, never inside untrusted repos.
+type WorkspaceRule struct {
+	Path       string `yaml:"path"`
+	Mode       string `yaml:"mode"`                 // mesh | public | both | offline
+	Preference string `yaml:"preference,omitempty"` // mesh-first | public-first
+	Mesh       string `yaml:"mesh,omitempty"`       // optional expected control plane host
+}
+
+// GatewayConfig configures the local-first multi-protocol LLM and egress proxy.
+type GatewayConfig struct {
+	Enabled         bool                     `yaml:"enabled,omitempty"`
+	Mode            string                   `yaml:"mode,omitempty"`       // public | mesh | both | offline
+	Preference      string                   `yaml:"preference,omitempty"` // mesh-first | public-first
+	DefaultProvider string                   `yaml:"default_provider,omitempty"`
+	MaxBodyMiB      int                      `yaml:"max_body_mib,omitempty"`
+	Providers       []GatewayProviderConfig  `yaml:"providers,omitempty"`
+	Usage           GatewayUsageConfig       `yaml:"usage,omitempty"`
+	EgressProxy     GatewayEgressProxyConfig `yaml:"egress_proxy,omitempty"`
+}
+
+// GatewayProviderConfig configures one outbound LLM provider for the local
+// gateway. Credentials are referenced by file path or env var name only, never
+// stored inline in YAML.
+type GatewayProviderConfig struct {
+	Name                string            `yaml:"name"`
+	Protocol            string            `yaml:"protocol"`             // openai-chat | openai-responses | anthropic | gemini
+	Backend             string            `yaml:"backend,omitempty"`    // direct (default) | vertex | bedrock | azure
+	TrustZone           string            `yaml:"trust_zone,omitempty"` // private | public | on-device
+	BaseURL             string            `yaml:"base_url,omitempty"`
+	Auth                string            `yaml:"auth,omitempty"` // api_key | passthrough | adc | aws_default | border_jwt | none
+	APIKeyPath          string            `yaml:"api_key_path,omitempty"`
+	APIKeyEnv           string            `yaml:"api_key_env,omitempty"`
+	Project             string            `yaml:"project,omitempty"`           // GCP Vertex project
+	Location            string            `yaml:"location,omitempty"`          // GCP Vertex region (e.g. us-central1)
+	AWSRegion           string            `yaml:"aws_region,omitempty"`        // AWS Bedrock region
+	AWSProfile          string            `yaml:"aws_profile,omitempty"`       // AWS shared config profile
+	AzureAPIVersion     string            `yaml:"azure_api_version,omitempty"` // Azure OpenAI api-version
+	Models              []string          `yaml:"models,omitempty"`
+	ModelAliases        map[string]string `yaml:"model_aliases,omitempty"`
+	DefaultModel        string            `yaml:"default_model,omitempty"`
+	DiscoverModels      bool              `yaml:"discover_models,omitempty"`
+	AllowPublicFallback bool              `yaml:"allow_public_fallback,omitempty"`
+	Labels              map[string]string `yaml:"labels,omitempty"`
+}
+
+// GatewayUsageConfig controls local SQLite metering, pricing, and private OTLP export.
+type GatewayUsageConfig struct {
+	Disabled      bool                           `yaml:"disabled,omitempty"`
+	RetentionDays int                            `yaml:"retention_days,omitempty"`
+	Pricing       map[string]GatewayModelPricing `yaml:"pricing,omitempty"`
+	OTLP          GatewayOTLPConfig              `yaml:"otlp,omitempty"`
+}
+
+// GatewayModelPricing holds per-1M-token USD rates for one model ID or prefix.
+type GatewayModelPricing struct {
+	InputPerMillion      float64 `yaml:"input_per_million"`
+	OutputPerMillion     float64 `yaml:"output_per_million"`
+	CacheReadPerMillion  float64 `yaml:"cache_read_per_million,omitempty"`
+	CacheWritePerMillion float64 `yaml:"cache_write_per_million,omitempty"`
+}
+
+// GatewayOTLPConfig configures push-based OpenTelemetry export for private usage.
+// The exporter strictly filters trust_zone == "private" so public and on-device
+// usage never leaves the workstation.
+type GatewayOTLPConfig struct {
+	Endpoint    string            `yaml:"endpoint,omitempty"`
+	CACertPath  string            `yaml:"ca_cert_path,omitempty"`
+	HeadersPath string            `yaml:"headers_path,omitempty"`
+	Headers     map[string]string `yaml:"headers,omitempty"`
+}
+
+// GatewayEgressProxyConfig controls cooperative HTTP(S)_PROXY forwarding for
+// non-LLM traffic in public and both modes. In mesh mode, control-plane
+// egress:// policy governs exclusively.
+type GatewayEgressProxyConfig struct {
+	Enabled    bool     `yaml:"enabled,omitempty"`
+	AllowHosts []string `yaml:"allow_hosts,omitempty"`
+	AuditOnly  bool     `yaml:"audit_only,omitempty"`
+}
+
+// ManagedPolicy is an optional root-owned OS policy file
+// (/etc/agentmesh/managed-policy.yaml) that enterprises can deploy via MDM to
+// set hard ceilings above user-writable node configuration.
+type ManagedPolicy struct {
+	Version                   string            `yaml:"version,omitempty"`
+	ControlPlaneURL           string            `yaml:"control_plane_url,omitempty"`
+	LockedMode                string            `yaml:"locked_mode,omitempty"`
+	AllowedModes              []string          `yaml:"allowed_modes,omitempty"`
+	ForbidStaticLocalAPIKeys  bool              `yaml:"forbid_static_local_api_keys,omitempty"`
+	ForbidMeshDetach          bool              `yaml:"forbid_mesh_detach,omitempty"`
+	RequireInspectedInference bool              `yaml:"require_inspected_inference,omitempty"`
+	MandatoryEgressFloor      map[string]string `yaml:"mandatory_egress_floor,omitempty"`
+	Workspaces                []WorkspaceRule   `yaml:"workspaces,omitempty"`
+}
+
+// Clone returns a deep copy of m, or nil if m is nil.
+func (m *ManagedPolicy) Clone() *ManagedPolicy {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.AllowedModes = slices.Clone(m.AllowedModes)
+	cp.MandatoryEgressFloor = maps.Clone(m.MandatoryEgressFloor)
+	cp.Workspaces = slices.Clone(m.Workspaces)
+	return &cp
 }
 
 // NodeConfigVersionV1Alpha1 is the only node config schema this build understands.

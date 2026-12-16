@@ -15,8 +15,10 @@
 package skill
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -36,6 +38,7 @@ func TestTargetPaths(t *testing.T) {
 	want := map[string]bool{
 		filepath.Join("/home/u", ".claude", "skills", Name, "SKILL.md"):           true,
 		filepath.Join("/home/u", ".gemini", "config", "skills", Name, "SKILL.md"): true,
+		filepath.Join("/home/u", ".codex", "skills", Name, "SKILL.md"):            true,
 	}
 	for _, target := range user {
 		if !want[target.Path()] {
@@ -117,5 +120,130 @@ func TestInstallReportsUnwritableTarget(t *testing.T) {
 	}
 	if _, err := Install(CustomTarget(filepath.Join(root, "skills"))); err == nil {
 		t.Error("install into an unwritable directory must return an error")
+	}
+}
+
+func TestAgentPluginManifestV1(t *testing.T) {
+	agentsDir := filepath.Join("..", "..", "agents")
+
+	pluginRaw, err := os.ReadFile(filepath.Join(agentsDir, "plugin.json"))
+	if err != nil {
+		t.Fatalf("reading agents/plugin.json: %v", err)
+	}
+	var pluginMap map[string]any
+	if err := json.Unmarshal(pluginRaw, &pluginMap); err != nil {
+		t.Fatalf("parsing agents/plugin.json: %v", err)
+	}
+	allowedPluginKeys := map[string]bool{
+		"$schema": true, "name": true, "version": true, "description": true,
+		"author": true, "homepage": true, "repository": true, "license": true,
+		"keywords": true, "extensions": true,
+	}
+	for k := range pluginMap {
+		if !allowedPluginKeys[k] {
+			t.Errorf("agents/plugin.json contains disallowed Agent Plugins v1.0.0 top-level key %q", k)
+		}
+	}
+	if got, _ := pluginMap["$schema"].(string); got != "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json" {
+		t.Errorf("agents/plugin.json $schema = %q, want Agent Plugins v1.0.0 plugin schema", got)
+	}
+	name, _ := pluginMap["name"].(string)
+	if !regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,63}$`).MatchString(name) || strings.Contains(name, "--") || strings.Contains(name, "..") {
+		t.Errorf("agents/plugin.json name %q violates Agent Plugins v1.0.0 naming rules", name)
+	}
+
+	mcpRaw, err := os.ReadFile(filepath.Join(agentsDir, "mcp.json"))
+	if err != nil {
+		t.Fatalf("reading agents/mcp.json: %v", err)
+	}
+	var mcpMap map[string]any
+	if err := json.Unmarshal(mcpRaw, &mcpMap); err != nil {
+		t.Fatalf("parsing agents/mcp.json: %v", err)
+	}
+	for k := range mcpMap {
+		if k != "$schema" && k != "mcpServers" {
+			t.Errorf("agents/mcp.json contains disallowed top-level key %q", k)
+		}
+	}
+	if got, _ := mcpMap["$schema"].(string); got != "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json" {
+		t.Errorf("agents/mcp.json $schema = %q, want Agent Plugins v1.0.0 mcp schema", got)
+	}
+	servers, ok := mcpMap["mcpServers"].(map[string]any)
+	if !ok || servers["agentmesh"] == nil {
+		t.Fatalf("agents/mcp.json missing mcpServers.agentmesh entry")
+	}
+	am, ok := servers["agentmesh"].(map[string]any)
+	if !ok || am["command"] != "agentmesh-node" {
+		t.Errorf("agents/mcp.json agentmesh server unexpected command: %#v", am)
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "skills", Name, fileName)); err != nil {
+		t.Errorf("agents plugin missing skills/%s/%s: %v", Name, fileName, err)
+	}
+}
+
+func TestInRepoHomebrewFormulaPresent(t *testing.T) {
+	formulaPath := filepath.Join("..", "..", "Formula", "agentmesh.rb")
+	raw, err := os.ReadFile(formulaPath)
+	if err != nil {
+		t.Fatalf("reading Formula/agentmesh.rb: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		"class Agentmesh < Formula",
+		`license "Apache-2.0"`,
+		`depends_on "go" => :build`,
+		`cmd/agentmesh-tray`,
+		"service do",
+		"agentmesh-node",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("Formula/agentmesh.rb missing %q", want)
+		}
+	}
+}
+
+func TestInRepoScoopBucketManifestValid(t *testing.T) {
+	manifestPath := filepath.Join("..", "..", "bucket", "agentmesh.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("reading bucket/agentmesh.json: %v", err)
+	}
+	var m struct {
+		Version      string `json:"version"`
+		License      string `json:"license"`
+		Architecture map[string]struct {
+			URL  string `json:"url"`
+			Hash string `json:"hash"`
+		} `json:"architecture"`
+		Bin []string `json:"bin"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("parsing bucket/agentmesh.json: %v", err)
+	}
+	if m.Version == "" {
+		t.Errorf("bucket/agentmesh.json version is empty")
+	}
+	if m.License != "Apache-2.0" {
+		t.Errorf("bucket/agentmesh.json license = %q, want Apache-2.0", m.License)
+	}
+	for _, arch := range []string{"64bit", "arm64"} {
+		entry, ok := m.Architecture[arch]
+		if !ok || entry.URL == "" || len(entry.Hash) != 64 {
+			t.Errorf("bucket/agentmesh.json architecture[%q] = %+v, want non-empty URL and 64-char sha256", arch, entry)
+		}
+	}
+	wantBin := map[string]bool{"agentmesh-node.exe": false, "agentmesh-one.exe": false}
+	for _, b := range m.Bin {
+		if b == "mcp-client.exe" {
+			t.Errorf("bucket/agentmesh.json should not expose debug helper mcp-client.exe on PATH")
+		}
+		if _, ok := wantBin[b]; ok {
+			wantBin[b] = true
+		}
+	}
+	for b, found := range wantBin {
+		if !found {
+			t.Errorf("bucket/agentmesh.json bin missing %q", b)
+		}
 	}
 }

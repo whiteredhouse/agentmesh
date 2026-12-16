@@ -29,6 +29,7 @@ import (
 	"github.com/google/agentmesh/api"
 	log "github.com/ipfs/go-log/v2"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	// Register PG and SQLite drivers
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -290,8 +291,8 @@ var migrations = []migration{
 				role VARCHAR(64) NOT NULL,
 				created_at BIGINT NOT NULL
 			)`,
-			`ALTER TABLE nodes ADD COLUMN owner_id VARCHAR(255) REFERENCES users(id)`,
-			`ALTER TABLE bootstrap_tokens ADD COLUMN owner_id VARCHAR(255) REFERENCES users(id)`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS owner_id VARCHAR(255) REFERENCES users(id)`,
+			`ALTER TABLE bootstrap_tokens ADD COLUMN IF NOT EXISTS owner_id VARCHAR(255) REFERENCES users(id)`,
 		},
 		sqlite: []string{
 			`CREATE TABLE IF NOT EXISTS users (
@@ -348,8 +349,8 @@ var migrations = []migration{
 	{
 		version: 5,
 		postgres: []string{
-			`ALTER TABLE nodes ADD COLUMN region VARCHAR(16) DEFAULT '' NOT NULL`,
-			`ALTER TABLE enrollment_requests ADD COLUMN region VARCHAR(16) DEFAULT '' NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS region VARCHAR(16) DEFAULT '' NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN IF NOT EXISTS region VARCHAR(16) DEFAULT '' NOT NULL`,
 		},
 		sqlite: []string{
 			`ALTER TABLE nodes ADD COLUMN region TEXT DEFAULT '' NOT NULL`,
@@ -608,6 +609,61 @@ var migrations = []migration{
 			)`,
 		},
 	},
+	{
+		// Optional mesh gateway guardrails (PolicyConfig.gateway_policy).
+		version: 23,
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS gateway_policy (
+				id INT PRIMARY KEY,
+				config_json TEXT NOT NULL
+			)`,
+		},
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS gateway_policy (
+				id INTEGER PRIMARY KEY,
+				config_json TEXT NOT NULL
+			)`,
+		},
+	},
+	{
+		// Persistent mesh metadata (including policy_seeded across ephemeral data dirs).
+		// Backfill policy_seeded on upgrade for any database that already has policy or
+		// prior-boot state so a v23->v24 upgrade with an explicit deny-all policy and
+		// ephemeral data-dir does not re-seed default open dev policies.
+		version: 24,
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS mesh_metadata (
+				key TEXT PRIMARY KEY,
+				value TEXT NOT NULL
+			)`,
+			`INSERT INTO mesh_metadata (key, value)
+			 SELECT 'policy_seeded', '1'
+			 WHERE EXISTS (SELECT 1 FROM roles)
+			    OR EXISTS (SELECT 1 FROM role_bindings)
+			    OR EXISTS (SELECT 1 FROM egress_destinations)
+			    OR EXISTS (SELECT 1 FROM policy_attested_claims)
+			    OR EXISTS (SELECT 1 FROM gateway_policy)
+			    OR EXISTS (SELECT 1 FROM keyring)
+			    OR EXISTS (SELECT 1 FROM nodes)
+			 ON CONFLICT (key) DO UPDATE SET value = '1'`,
+		},
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS mesh_metadata (
+				key TEXT PRIMARY KEY,
+				value TEXT NOT NULL
+			)`,
+			`INSERT INTO mesh_metadata (key, value)
+			 SELECT 'policy_seeded', '1'
+			 WHERE EXISTS (SELECT 1 FROM roles)
+			    OR EXISTS (SELECT 1 FROM role_bindings)
+			    OR EXISTS (SELECT 1 FROM egress_destinations)
+			    OR EXISTS (SELECT 1 FROM policy_attested_claims)
+			    OR EXISTS (SELECT 1 FROM gateway_policy)
+			    OR EXISTS (SELECT 1 FROM keyring)
+			    OR EXISTS (SELECT 1 FROM nodes)
+			 ON CONFLICT (key) DO UPDATE SET value = '1'`,
+		},
+	},
 }
 
 var meshPrefixMigration = []string{
@@ -657,10 +713,10 @@ func logSchemaMigrated(from, to int) {
 		return
 	}
 	if from == 0 {
-		logger.Infof("Initialized database schema at version %d", to)
+		logger.Infow("Initialized database schema", "version", to)
 		return
 	}
-	logger.Infof("Migrated database schema from version %d to %d", from, to)
+	logger.Infow("Migrated database schema", "from_version", from, "to_version", to)
 }
 
 func (s *SQLStore) initSchemaDefault() error {
@@ -708,7 +764,7 @@ func (s *SQLStore) initSchemaDefault() error {
 			if err := tx.Commit(); err != nil {
 				return err
 			}
-			logger.Debugf("Applied schema migration version %d", m.version)
+			logger.Debugw("Applied schema migration", "version", m.version)
 			currentVersion = m.version
 			return nil
 		}()
@@ -749,12 +805,8 @@ func (s *SQLStore) initSchemaPostgres() error {
 		}
 
 		for _, query := range m.postgres {
-			if _, err := tx.Exec(query); err != nil {
-				errStr := strings.ToLower(err.Error())
-				if strings.Contains(errStr, "duplicate column") || strings.Contains(errStr, "already exists") {
-					continue
-				}
-				return fmt.Errorf("migration version %d failed: query %q failed: %w", m.version, query, err)
+			if err := execIdempotentPostgresMigrationStmt(tx, m.version, query); err != nil {
+				return err
 			}
 		}
 
@@ -763,7 +815,7 @@ func (s *SQLStore) initSchemaPostgres() error {
 			return fmt.Errorf("failed to update schema_migrations version: %w", err)
 		}
 
-		logger.Debugf("Applied schema migration version %d", m.version)
+		logger.Debugw("Applied schema migration", "version", m.version)
 		currentVersion = m.version
 	}
 
@@ -772,6 +824,37 @@ func (s *SQLStore) initSchemaPostgres() error {
 	}
 	logSchemaMigrated(startVersion, currentVersion)
 
+	return nil
+}
+
+type sqlTxExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// execIdempotentPostgresMigrationStmt wraps each migration statement in a
+// PostgreSQL SAVEPOINT so an idempotent "duplicate column"/"already exists"
+// error rolls back only the subtransaction instead of aborting the outer
+// migration transaction (SQLSTATE 25P02).
+func execIdempotentPostgresMigrationStmt(tx sqlTxExecer, version int, query string) error {
+	if _, err := tx.Exec("SAVEPOINT migration_stmt"); err != nil {
+		return fmt.Errorf("migration version %d failed: savepoint failed: %w", version, err)
+	}
+	if _, err := tx.Exec(query); err != nil {
+		errStr := strings.ToLower(err.Error())
+		if strings.Contains(errStr, "duplicate column") || strings.Contains(errStr, "already exists") {
+			if _, rbErr := tx.Exec("ROLLBACK TO SAVEPOINT migration_stmt"); rbErr != nil {
+				return fmt.Errorf("migration version %d failed: rollback to savepoint failed: %w", version, rbErr)
+			}
+			if _, relErr := tx.Exec("RELEASE SAVEPOINT migration_stmt"); relErr != nil {
+				return fmt.Errorf("migration version %d failed: release savepoint failed: %w", version, relErr)
+			}
+			return nil
+		}
+		return fmt.Errorf("migration version %d failed: query %q failed: %w", version, query, err)
+	}
+	if _, err := tx.Exec("RELEASE SAVEPOINT migration_stmt"); err != nil {
+		return fmt.Errorf("migration version %d failed: release savepoint failed: %w", version, err)
+	}
 	return nil
 }
 
@@ -920,9 +1003,12 @@ func (s *SQLStore) RotateKeys(ctx context.Context, newPriv ed25519.PrivateKey, n
 	now := time.Now()
 	expireTime := now.Add(gracePeriod)
 
-	// Set expiration on the current active key
-	updateQuery := s.rebind(`UPDATE keyring SET expiration = ? WHERE expiration IS NULL`)
-	if _, err := tx.ExecContext(ctx, updateQuery, expireTime.UnixMilli()); err != nil {
+	// Set expiration on the current active key and give the grace period to
+	// any operator-managed verifying keys (sentinel year-9999 expiry) when
+	// automatic rotation resumes, without shortening keys already in a finite
+	// grace period.
+	updateQuery := s.rebind(`UPDATE keyring SET expiration = ? WHERE expiration IS NULL OR expiration >= ?`)
+	if _, err := tx.ExecContext(ctx, updateQuery, expireTime.UnixMilli(), operatorKeyNoExpiry.UnixMilli()); err != nil {
 		return err
 	}
 
@@ -1014,8 +1100,16 @@ func (s *SQLStore) SaveInitialKey(ctx context.Context, priv ed25519.PrivateKey, 
 	return tx.Commit()
 }
 
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 // EnrollNode implements Store.
 func (s *SQLStore) EnrollNode(ctx context.Context, node *EnrolledNode) error {
+	return s.enrollNodeExec(ctx, s.db, node)
+}
+
+func (s *SQLStore) enrollNodeExec(ctx context.Context, exec sqlExecer, node *EnrolledNode) error {
 	labelsJSON, err := json.Marshal(node.Labels)
 	if err != nil {
 		return fmt.Errorf("failed to marshal labels: %w", err)
@@ -1040,7 +1134,7 @@ func (s *SQLStore) EnrollNode(ctx context.Context, node *EnrolledNode) error {
 	}
 
 	ownerIDNull := sql.NullString{String: node.OwnerID, Valid: node.OwnerID != ""}
-	_, err = s.db.ExecContext(ctx, query,
+	_, err = exec.ExecContext(ctx, query,
 		node.PeerID,
 		node.PublicKey,
 		node.Biscuit,
@@ -1102,19 +1196,7 @@ func (s *SQLStore) GetNode(ctx context.Context, peerID string) (*EnrolledNode, e
 
 // SetNodeBanned implements Store.
 func (s *SQLStore) SetNodeBanned(ctx context.Context, peerID string, banned bool) error {
-	query := s.rebind(`UPDATE nodes SET banned = ? WHERE peer_id = ?`)
-	res, err := s.db.ExecContext(ctx, query, banned, peerID)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.SetNodeAndIdentityBanned(ctx, peerID, "", banned)
 }
 
 // SetNodeAutonomousRecovery implements Store.
@@ -1182,6 +1264,14 @@ func (s *SQLStore) SetNodeAndIdentityBanned(ctx context.Context, peerID, identit
 	if n == 0 {
 		return ErrNotFound
 	}
+	if banned {
+		// Evict any active router lease for the banned peer so /info,
+		// /register, /enroll, P2PMeshAdapter, and metrics stop advertising it
+		// immediately rather than waiting for the lease TTL to expire.
+		if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM routers WHERE peer_id = ?`), peerID); err != nil {
+			return err
+		}
+	}
 	if identity != "" {
 		if banned {
 			_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO banned_identities (identity, banned_at) VALUES (?, ?) ON CONFLICT (identity) DO NOTHING`), identity, time.Now().UnixMilli())
@@ -1247,7 +1337,11 @@ func (s *SQLStore) DeleteSilentBootstrapNodes(ctx context.Context, before, ephem
 func (s *SQLStore) DeleteStaleEnrollmentRequests(ctx context.Context, before, ephemeralBefore time.Time) (int64, error) {
 	// The OR form, rather than COALESCE over the two columns, lets an index
 	// on either column serve the predicate.
-	res, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM enrollment_requests WHERE resolved_at < ? OR (resolved_at IS NULL AND created_at < ?)`), before.UnixMilli(), before.UnixMilli())
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		DELETE FROM enrollment_requests
+		WHERE (resolved_at < ? OR (resolved_at IS NULL AND created_at < ?))
+		AND NOT EXISTS (SELECT 1 FROM bootstrap_tokens WHERE id = enrollment_requests.token_id AND ephemeral = ?)`),
+		before.UnixMilli(), before.UnixMilli(), true)
 	if err != nil {
 		return 0, err
 	}
@@ -1355,8 +1449,8 @@ func (s *SQLStore) UpsertRouterLease(ctx context.Context, lease *RouterLease) er
 // reads the same to every replica and caller; the control plane shuffles the
 // list it hands members (routerAddresses) so they spread across the routers.
 func (s *SQLStore) GetActiveRouters(ctx context.Context) ([]RouterLease, error) {
-	query := s.rebind(`SELECT peer_id, multiaddresses, last_lease_renewal, expires_at, connected_peers, dht_size, connections, connection_limit, ingress_url FROM routers WHERE expires_at > ? ORDER BY peer_id`)
-	rows, err := s.db.QueryContext(ctx, query, time.Now().UnixMilli())
+	query := s.rebind(`SELECT r.peer_id, r.multiaddresses, r.last_lease_renewal, r.expires_at, r.connected_peers, r.dht_size, r.connections, r.connection_limit, r.ingress_url FROM routers r WHERE r.expires_at > ? AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.peer_id = r.peer_id AND n.banned = ?) ORDER BY r.peer_id`)
+	rows, err := s.db.QueryContext(ctx, query, time.Now().UnixMilli(), true)
 	if err != nil {
 		return nil, err
 	}
@@ -1399,10 +1493,42 @@ func (s *SQLStore) GetActiveRouters(ctx context.Context) ([]RouterLease, error) 
 	return leases, rows.Err()
 }
 
+func (s *SQLStore) markPolicySeededTx(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, s.rebind(
+		`INSERT INTO mesh_metadata (key, value) VALUES ('policy_seeded', '1')
+		 ON CONFLICT (key) DO UPDATE SET value = '1'`,
+	))
+	return err
+}
+
+// MarkPolicySeeded persists the policy_seeded marker in mesh_metadata.
+func (s *SQLStore) MarkPolicySeeded(ctx context.Context) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		return s.markPolicySeededTx(ctx, tx)
+	})
+}
+
+// IsPolicySeeded reports whether a mesh policy has ever been seeded or saved in
+// this database.
+func (s *SQLStore) IsPolicySeeded(ctx context.Context) (bool, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM mesh_metadata WHERE key = 'policy_seeded'").Scan(&val)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return val == "1", nil
+}
+
 // SaveMeshPolicy replaces the entire mesh policy with the provided roles and bindings.
 func (s *SQLStore) SaveMeshPolicy(ctx context.Context, roles []*api.PolicyRole, bindings []*api.PolicyBinding) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
-		return s.saveMeshPolicyTx(ctx, tx, roles, bindings)
+		if err := s.saveMeshPolicyTx(ctx, tx, roles, bindings); err != nil {
+			return err
+		}
+		return s.markPolicySeededTx(ctx, tx)
 	})
 }
 
@@ -1416,8 +1542,8 @@ func (s *SQLStore) SavePolicyDocument(ctx context.Context, roles []*api.PolicyRo
 	})
 }
 
-// SavePolicyConfig replaces roles, bindings, egress destinations, and
-// attested_claims in one transaction.
+// SavePolicyConfig replaces roles, bindings, egress destinations,
+// attested_claims, and optional gateway_policy in one transaction.
 func (s *SQLStore) SavePolicyConfig(ctx context.Context, cfg *api.PolicyConfig) error {
 	if cfg == nil {
 		cfg = &api.PolicyConfig{}
@@ -1429,7 +1555,13 @@ func (s *SQLStore) SavePolicyConfig(ctx context.Context, cfg *api.PolicyConfig) 
 		if err := s.saveEgressDestinationsTx(ctx, tx, cfg.Egress); err != nil {
 			return err
 		}
-		return s.saveAttestedClaimsTx(ctx, tx, cfg.AttestedClaims)
+		if err := s.saveAttestedClaimsTx(ctx, tx, cfg.AttestedClaims); err != nil {
+			return err
+		}
+		if err := s.saveGatewayPolicyTx(ctx, tx, cfg.GatewayPolicy); err != nil {
+			return err
+		}
+		return s.markPolicySeededTx(ctx, tx)
 	})
 }
 
@@ -1474,6 +1606,41 @@ func (s *SQLStore) GetAttestedClaims(ctx context.Context) ([]string, error) {
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func (s *SQLStore) saveGatewayPolicyTx(ctx context.Context, tx *sql.Tx, gp *api.GatewayPolicy) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM gateway_policy"); err != nil {
+		return err
+	}
+	if gp == nil || proto.Equal(gp, &api.GatewayPolicy{}) {
+		return nil
+	}
+	data, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(gp)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, s.rebind("INSERT INTO gateway_policy (id, config_json) VALUES (1, ?)"), string(data))
+	return err
+}
+
+// GetGatewayPolicy loads the optional mesh gateway policy.
+func (s *SQLStore) GetGatewayPolicy(ctx context.Context) (*api.GatewayPolicy, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, "SELECT config_json FROM gateway_policy WHERE id = 1").Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	gp := &api.GatewayPolicy{}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(raw), gp); err != nil {
+		return nil, fmt.Errorf("stored gateway_policy does not parse: %w", err)
+	}
+	return gp, nil
 }
 
 // inTx runs fn in a transaction and commits when it returns nil.
@@ -1559,6 +1726,11 @@ func (s *SQLStore) saveMeshPolicyTx(ctx context.Context, tx *sql.Tx, roles []*ap
 				return err
 			}
 		}
+		if r.GetAllowIngressDocuments() {
+			if _, err := tx.ExecContext(ctx, s.rebind("INSERT INTO role_permissions (role_name, resource_type, resource_value) VALUES (?, 'ingress_documents', 'true')"), r.Name); err != nil {
+				return err
+			}
+		}
 	}
 
 	for _, b := range bindings {
@@ -1586,12 +1758,23 @@ func (s *SQLStore) saveMeshPolicyTx(ctx context.Context, tx *sql.Tx, roles []*ap
 // GetMeshPolicy retrieves the entire mesh policy as structured data, in an
 // order that does not change between reads: the policy is rendered to text
 // a member compares with the last text it fetched to tell a change.
+// All three SELECTs execute inside a single read-only snapshot transaction so
+// concurrent SavePolicyConfig updates never produce torn reads.
 func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api.PolicyBinding, error) {
-	rolesRows, err := s.db.QueryContext(ctx, s.rebind("SELECT name FROM roles ORDER BY name"))
+	txOpts := &sql.TxOptions{ReadOnly: true}
+	if s.isPostgres() {
+		txOpts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.db.BeginTx(ctx, txOpts)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() { _ = rolesRows.Close() }()
+	defer func() { _ = tx.Rollback() }()
+
+	rolesRows, err := tx.QueryContext(ctx, s.rebind("SELECT name FROM roles ORDER BY name"))
+	if err != nil {
+		return nil, nil, err
+	}
 
 	rolesMap := make(map[string]*api.PolicyRole)
 	var roles []*api.PolicyRole
@@ -1599,6 +1782,7 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 	for rolesRows.Next() {
 		var name string
 		if err := rolesRows.Scan(&name); err != nil {
+			_ = rolesRows.Close()
 			return nil, nil, err
 		}
 		role := &api.PolicyRole{Name: name}
@@ -1606,18 +1790,22 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 		roles = append(roles, role)
 	}
 	if err := rolesRows.Err(); err != nil {
+		_ = rolesRows.Close()
+		return nil, nil, err
+	}
+	if err := rolesRows.Close(); err != nil {
 		return nil, nil, err
 	}
 
-	permsRows, err := s.db.QueryContext(ctx, s.rebind("SELECT role_name, resource_type, resource_value FROM role_permissions ORDER BY role_name, resource_type, resource_value"))
+	permsRows, err := tx.QueryContext(ctx, s.rebind("SELECT role_name, resource_type, resource_value FROM role_permissions ORDER BY role_name, resource_type, resource_value"))
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() { _ = permsRows.Close() }()
 
 	for permsRows.Next() {
 		var roleName, resType, resValue string
 		if err := permsRows.Scan(&roleName, &resType, &resValue); err != nil {
+			_ = permsRows.Close()
 			return nil, nil, err
 		}
 		if r, ok := rolesMap[roleName]; ok {
@@ -1635,33 +1823,41 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 			case "http":
 				g := &api.HTTPGrant{}
 				if err := protojson.Unmarshal([]byte(resValue), g); err != nil {
+					_ = permsRows.Close()
 					return nil, nil, fmt.Errorf("role %s: stored http grant does not parse: %w", roleName, err)
 				}
 				r.Http = append(r.Http, g)
 			case "ingress":
 				g := &api.IngressGrant{}
 				if err := protojson.Unmarshal([]byte(resValue), g); err != nil {
+					_ = permsRows.Close()
 					return nil, nil, fmt.Errorf("role %s: stored ingress grant does not parse: %w", roleName, err)
 				}
 				r.AllowedIngress = append(r.AllowedIngress, g)
+			case "ingress_documents":
+				r.AllowIngressDocuments = resValue == "true"
 			}
 		}
 	}
 	if err := permsRows.Err(); err != nil {
+		_ = permsRows.Close()
+		return nil, nil, err
+	}
+	if err := permsRows.Close(); err != nil {
 		return nil, nil, err
 	}
 
-	bindingsRows, err := s.db.QueryContext(ctx, s.rebind("SELECT role_name, member, claims_json FROM role_bindings ORDER BY role_name, claims_json, member"))
+	bindingsRows, err := tx.QueryContext(ctx, s.rebind("SELECT role_name, member, claims_json FROM role_bindings ORDER BY role_name, claims_json, member"))
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() { _ = bindingsRows.Close() }()
 
 	var bindings []*api.PolicyBinding
 	var lastRole, lastClaimsJSON string
 	for bindingsRows.Next() {
 		var roleName, member, claimsJSON string
 		if err := bindingsRows.Scan(&roleName, &member, &claimsJSON); err != nil {
+			_ = bindingsRows.Close()
 			return nil, nil, err
 		}
 		if n := len(bindings); n > 0 && lastRole == roleName && lastClaimsJSON == claimsJSON {
@@ -1671,6 +1867,7 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 		var claimsMap map[string]string
 		if claimsJSON != "" {
 			if err := json.Unmarshal([]byte(claimsJSON), &claimsMap); err != nil {
+				_ = bindingsRows.Close()
 				return nil, nil, fmt.Errorf("role %s: stored binding claims do not parse: %w", roleName, err)
 			}
 		}
@@ -1683,6 +1880,10 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 		lastClaimsJSON = claimsJSON
 	}
 	if err := bindingsRows.Err(); err != nil {
+		_ = bindingsRows.Close()
+		return nil, nil, err
+	}
+	if err := bindingsRows.Close(); err != nil {
 		return nil, nil, err
 	}
 
@@ -1692,7 +1893,10 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 // SaveEgressDestinations replaces the egress section of the mesh policy.
 func (s *SQLStore) SaveEgressDestinations(ctx context.Context, egress []*api.EgressDestination) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
-		return s.saveEgressDestinationsTx(ctx, tx, egress)
+		if err := s.saveEgressDestinationsTx(ctx, tx, egress); err != nil {
+			return err
+		}
+		return s.markPolicySeededTx(ctx, tx)
 	})
 }
 
@@ -2014,6 +2218,164 @@ func (s *SQLStore) ResolveEnrollmentRequest(ctx context.Context, id string, stat
 		return ErrEnrollmentAlreadyResolved
 	}
 	return nil
+}
+
+// ApproveEnrollmentRequest implements Store.
+func (s *SQLStore) ApproveEnrollmentRequest(ctx context.Context, id, tokenID string, now time.Time, node *EnrolledNode, resolvedBy string) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		// Claim the pending request first so SQLite acquires the write lock
+		// immediately (avoiding read-to-write SQLITE_BUSY deadlocks) and
+		// PostgreSQL locks the enrollment_requests row against concurrent
+		// approve/reject calls.
+		resolveQuery := `UPDATE enrollment_requests SET status = ?, biscuit_token = ?, resolved_at = ?, resolved_by = ?
+			WHERE id = ? AND status = ?`
+		res, err := tx.ExecContext(ctx, s.rebind(resolveQuery),
+			int(api.EnrollmentStatus_ENROLLMENT_STATUS_APPROVED),
+			node.Biscuit,
+			now.UnixMilli(),
+			resolvedBy,
+			id,
+			int(api.EnrollmentStatus_ENROLLMENT_STATUS_PENDING),
+		)
+		if err != nil {
+			return fmt.Errorf("failed to resolve enrollment request: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to resolve enrollment request: %w", err)
+		}
+		if n == 0 {
+			var exists int
+			qErr := tx.QueryRowContext(ctx, s.rebind(`SELECT 1 FROM enrollment_requests WHERE id = ?`), id).Scan(&exists)
+			if qErr == sql.ErrNoRows {
+				return ErrNotFound
+			}
+			if qErr != nil {
+				return fmt.Errorf("failed to inspect enrollment request: %w", qErr)
+			}
+			return ErrEnrollmentAlreadyResolved
+		}
+
+		// Fail closed if the peer was banned after its enrollment was queued;
+		// rolling back leaves the request PENDING, token usages intact, and
+		// any existing node ClaimsJSON untouched.
+		var banned bool
+		banErr := tx.QueryRowContext(ctx, s.rebind(`SELECT banned FROM nodes WHERE peer_id = ?`), node.PeerID).Scan(&banned)
+		if banErr != nil && banErr != sql.ErrNoRows {
+			return fmt.Errorf("failed to check node ban: %w", banErr)
+		}
+		if banErr == nil && banned {
+			return ErrNodeBanned
+		}
+
+		consumeQuery := `UPDATE bootstrap_tokens SET usages_count = usages_count + 1
+			WHERE id = ? AND usages_count < max_usages AND revoked_at IS NULL AND expires_at > ?`
+		consumeRes, err := tx.ExecContext(ctx, s.rebind(consumeQuery), tokenID, now.UnixMilli())
+		if err != nil {
+			return fmt.Errorf("failed to consume token usage: %w", err)
+		}
+		consumed, err := consumeRes.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to consume token usage: %w", err)
+		}
+		if consumed == 0 {
+			return ErrBootstrapTokenUnusable
+		}
+
+		if err := s.enrollNodeExec(ctx, tx, node); err != nil {
+			return fmt.Errorf("failed to enroll node: %w", err)
+		}
+		return nil
+	})
+}
+
+// AutoApproveEnrollment implements Store.
+func (s *SQLStore) AutoApproveEnrollment(ctx context.Context, req *EnrollmentRequest, tokenID string, now time.Time, node *EnrolledNode) (*EnrollmentRequest, bool, error) {
+	labelsJSON, err := json.Marshal(req.Labels)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to marshal labels: %w", err)
+	}
+	var resAt sql.NullInt64
+	if req.ResolvedAt != nil {
+		resAt = sql.NullInt64{Int64: req.ResolvedAt.UnixMilli(), Valid: true}
+	}
+
+	var existing *EnrollmentRequest
+	var created bool
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		// Insert with ON CONFLICT DO NOTHING as the first statement so
+		// concurrent /enroll calls for the same peer_id serialize on the
+		// unique constraint without double-spending token usages or
+		// clobbering nodes.biscuit_token.
+		insertQuery := `INSERT INTO enrollment_requests (id, peer_id, public_key, token_id, status, labels_json, biscuit_token, created_at, resolved_at, resolved_by)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (peer_id) DO NOTHING`
+		res, err := tx.ExecContext(ctx, s.rebind(insertQuery),
+			req.ID,
+			req.PeerID,
+			req.PublicKey,
+			req.TokenID,
+			int(req.Status),
+			string(labelsJSON),
+			req.BiscuitToken,
+			req.CreatedAt.UnixMilli(),
+			resAt,
+			req.ResolvedBy,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to create enrollment request: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to check created enrollment request: %w", err)
+		}
+		if n == 0 {
+			selectQuery := `SELECT id, peer_id, public_key, token_id, status, labels_json, biscuit_token, created_at, resolved_at, resolved_by
+				FROM enrollment_requests WHERE peer_id = ?`
+			found, err := s.scanEnrollmentRequest(tx.QueryRowContext(ctx, s.rebind(selectQuery), req.PeerID))
+			if err != nil {
+				return err
+			}
+			existing = found
+			return nil
+		}
+
+		var banned bool
+		banErr := tx.QueryRowContext(ctx, s.rebind(`SELECT banned FROM nodes WHERE peer_id = ?`), node.PeerID).Scan(&banned)
+		if banErr != nil && banErr != sql.ErrNoRows {
+			return fmt.Errorf("failed to check node ban: %w", banErr)
+		}
+		if banErr == nil && banned {
+			return ErrNodeBanned
+		}
+
+		consumeQuery := `UPDATE bootstrap_tokens SET usages_count = usages_count + 1
+			WHERE id = ? AND usages_count < max_usages AND revoked_at IS NULL AND expires_at > ?`
+		consumeRes, err := tx.ExecContext(ctx, s.rebind(consumeQuery), tokenID, now.UnixMilli())
+		if err != nil {
+			return fmt.Errorf("failed to consume token usage: %w", err)
+		}
+		consumed, err := consumeRes.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to consume token usage: %w", err)
+		}
+		if consumed == 0 {
+			return ErrBootstrapTokenUnusable
+		}
+
+		if err := s.enrollNodeExec(ctx, tx, node); err != nil {
+			return fmt.Errorf("failed to enroll node: %w", err)
+		}
+		created = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !created {
+		return existing, false, nil
+	}
+	return req, true, nil
 }
 
 // ListNodes implements Store.
@@ -2440,14 +2802,14 @@ func (s *SQLStore) RotateOIDCKeys(ctx context.Context, kid string, newPriv, newP
 
 	now := time.Now()
 	if gracePeriod > 0 {
-		expireTime := now.Add(gracePeriod)
-		updateQuery := s.rebind(`UPDATE oidc_keyring SET expiration = ? WHERE expiration IS NULL`)
-		if _, err := tx.ExecContext(ctx, updateQuery, expireTime.UnixMilli()); err != nil {
+		expireMs := now.Add(gracePeriod).UnixMilli()
+		updateQuery := s.rebind(`UPDATE oidc_keyring SET expiration = ? WHERE expiration IS NULL OR expiration >= ?`)
+		if _, err := tx.ExecContext(ctx, updateQuery, expireMs, operatorKeyNoExpiry.UnixMilli()); err != nil {
 			return err
 		}
 	} else {
-		deleteActiveQuery := s.rebind(`DELETE FROM oidc_keyring WHERE expiration IS NULL`)
-		if _, err := tx.ExecContext(ctx, deleteActiveQuery); err != nil {
+		deleteActiveQuery := s.rebind(`DELETE FROM oidc_keyring WHERE expiration IS NULL OR expiration >= ?`)
+		if _, err := tx.ExecContext(ctx, deleteActiveQuery, operatorKeyNoExpiry.UnixMilli()); err != nil {
 			return err
 		}
 	}

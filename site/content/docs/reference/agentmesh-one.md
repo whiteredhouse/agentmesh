@@ -29,6 +29,7 @@ downloaded tunnel connector.
 |---|---|---|
 | `--bind-address` | `0.0.0.0` | Host to bind. |
 | `--port` | `0` | TCP port. `0` picks a free one and prints it in the banner. |
+| `--tls-cert`, `--tls-key` | | PEM certificate (leaf + optional intermediates) and matching private key to serve HTTPS and WSS (`/tls/ws`) natively on the single listener (TLS 1.2+, HTTP/2 enabled). Both flags must be set together and cannot be combined with `--tunnel` or an `http://` `--external-url`. Files are polled every 30s for hot-reload; `agentmesh_one_tls_cert_expiry_timestamp_seconds` and `agentmesh_one_tls_reload_errors_total` report certificate expiry and reload errors. |
 | `--external-url` | | Public URL on which nodes reach this instance, for a reverse proxy or a hosted platform. Can also be set with `AGENTMESH_EXTERNAL_URL`. It is the router address members dial and the OIDC issuer the control plane signs with; neither is inferred from request headers. Behind a proxy (Cloud Run, Fly.io, a forwarded Codespaces port) set it, or use `--tunnel`; without it the instance advertises its own listener, logs a warning on the first proxied request and counts them in `agentmesh_one_proxied_requests_without_external_url_total`. |
 | `--tunnel` | | Publish the port through a tunnel provider and use the resulting URL as the external URL. Providers: `cloudflare` (a free quick tunnel on `*.trycloudflare.com` by default, no account needed) and `codespaces` (the `https` URL GitHub Codespaces assigns to the forwarded port, read from `CODESPACE_NAME` and `GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN`; nothing is started, and the log reports whether the port answers from the internet). |
 | `--tunnel-token-path` | | File containing the tunnel provider authentication token (can also be set with `AGENTMESH_TUNNEL_TOKEN`). Use together with `--tunnel <provider> --external-url https://mesh.example.com` for a permanent custom domain. |
@@ -48,6 +49,7 @@ downloaded tunnel connector.
 | `--workload-issuer` | | Workload OIDC issuer(s), repeatable or comma-separated (`<issuer>` or `<issuer>=<email-suffix>`). Automatically added to `--issuer` and refused at `/user/*` and `/oauth/authorize`. One that does not answer at start-up is resolved in the background and its tokens refused until then (`agentmesh_control_plane_workload_issuer_ready{issuer}`); a `--issuer` that does not answer is fatal. |
 | `--oidc-client-id` | first audience | Client ID advertised on `/info`. |
 | `--allowed-audiences` | `agentmesh-audience` | Accepted OIDC audiences. |
+| `--oauth-allowed-redirect-origins` | | Comma-separated list of non-loopback `https://` origins (`https://host[:port]`) allowed for OAuth 2.1 `/oauth/authorize` `redirect_uri` values. |
 | `--enroll-qr` | when stdout is a terminal | Print a device-enrollment QR code at startup. Only for `https` URLs. |
 | `--enroll-qr-max-usages` | `1` | How many devices the startup QR admits. |
 | `--log-level` | `info` | `debug`, `info`, `warn`, `error`. |
@@ -101,13 +103,15 @@ The subcommands talk to a running instance over its HTTP API. Shared flags:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--server` | `http://127.0.0.1:8080` | Base URL of the instance. |
+| `--server` | `http://127.0.0.1:8080` | Base URL of the instance. Non-loopback URLs must use `https://` unless `--insecure-control-plane` is set. |
+| `--ca-cert` | | PEM CA certificate bundle used to verify `--server` over HTTPS (custom-only pool; fails fast if `--server` uses `http://`). |
+| `--insecure-control-plane` | `false` | Allow plaintext `http://` `--server` URLs to non-loopback hosts. Transmits the admin bearer token in cleartext; use only on private cluster networks. |
 | `--admin-token-path` | | File containing the admin token. Can also be set with `AGENTMESH_ADMIN_TOKEN`, or read from `--data-dir`. |
 | `--data-dir` | `.` | Where to find the saved admin token. |
 
 | Command | Flags | Effect |
 |---|---|---|
-| `token create` | `--role` (`mesh:role:node`), `--ttl-hours` (24), `--max-usages` (1), `--description`, `--autonomous-recovery` | Mint a token. Prints it once on stdout. |
+| `token create` | `--role` (`mesh:role:node`), `--ttl-hours` (24), `--max-usages` (1), `--description`, `--autonomous-recovery` | Mint a component enrollment token (`mesh:role:node` or `mesh:role:router`). Prints it once on stdout. |
 | `token list` | | Tokens with usage count, status (`active`, `exhausted`, `expired`, `revoked`) and expiry. |
 | `token revoke <id>` | | Revoke by ID or unambiguous ID prefix. Enrolled devices keep their identity. |
 | `token qr` | `--enroll-url`, `--ttl-hours`, `--max-usages`, `--description`, `--autonomous-recovery` | Mint a node token and print `mesh://enroll?server=<url>&token=<token>` as a terminal QR code. The URL must be `https`. |

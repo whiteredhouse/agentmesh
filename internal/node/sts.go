@@ -17,6 +17,7 @@ package node
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -25,6 +26,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,6 +56,25 @@ func (n *AgentMeshNode) GetRequestIdentity(ctx context.Context) []byte {
 		return b
 	}
 	return n.GetIdentity()
+}
+
+// GetOutboundRequestIdentity returns a sealed copy of the caller Biscuit from
+// ctx when present, falling back to a sealed copy of this node's standing
+// Biscuit so outbound P2P requests never transmit an unsealed Biscuit to remote
+// peers.
+func (n *AgentMeshNode) GetOutboundRequestIdentity(ctx context.Context) []byte {
+	if b := CallerBiscuitFromContext(ctx); len(b) > 0 {
+		sealed, err := identity.SealBiscuitForWire(b)
+		if err != nil {
+			if errors.Is(err, identity.ErrNotABiscuit) {
+				return b
+			}
+			logger.Errorf("[AuthN] Failed to seal caller biscuit for wire transmission: %v", err)
+			return nil
+		}
+		return sealed
+	}
+	return n.GetSealedIdentity()
 }
 
 // trustedPublicKeys returns the Control Plane Ed25519 public keys currently
@@ -117,11 +138,17 @@ func (n *AgentMeshNode) verifyLocalCallerBiscuit(rawToken []byte) (*identity.Ver
 	if err != nil {
 		return nil, err
 	}
+	if slices.Contains(claims.Roles, api.RoleRouter) {
+		return nil, errors.New("router biscuits cannot be used as local caller credentials")
+	}
 	if len(claims.TaskRules) == 0 {
-		if localPID, pErr := n.localPeerID(); pErr == nil && localPID != "" {
-			if claims.ClientPeerID != "" && claims.ClientPeerID != localPID.String() {
-				return nil, fmt.Errorf("standing biscuit client_peer_id %s is not bound to this node %s", claims.ClientPeerID, localPID.String())
-			}
+		localPID, pErr := n.localPeerID()
+		if pErr != nil || localPID == "" {
+			return nil, errors.New("cannot verify standing biscuit binding: node peer ID unavailable")
+		}
+		clientPID, decErr := peer.Decode(claims.ClientPeerID)
+		if claims.ClientPeerID == "" || decErr != nil || clientPID != localPID {
+			return nil, fmt.Errorf("standing biscuit client_peer_id %q is not bound to this node %s", claims.ClientPeerID, localPID.String())
 		}
 	}
 	return claims, nil
@@ -240,6 +267,12 @@ func (n *AgentMeshNode) MintBorderJWT(ctx context.Context, callerBiscuit []byte,
 	}
 	cache := n.stsTokenCache
 	n.mu.Unlock()
+	if b, _, err := identity.UnmarshalInbound(callerBiscuit); err == nil && n.IsBiscuitRevoked(b) {
+		if cache != nil {
+			cache.Remove(cacheKey)
+		}
+		return nil, errors.New("biscuit is revoked")
+	}
 	if cache != nil {
 		if cached, ok := cache.Get(cacheKey); ok && cached != nil {
 			if cached.GetExpireTime().IsValid() && cached.GetExpireTime().AsTime().After(time.Now().Add(10*time.Second)) {
@@ -708,8 +741,15 @@ func authenticateSidecarCaller(node *AgentMeshNode, sidecarToken string, r *http
 		if sidecarToken != "" && constantTimeEqual(bearer, sidecarToken) {
 			return nil, true
 		}
-		if biscuitBytes, isMeshCred, err := node.resolveCallerCredential(r.Context(), bearer); isMeshCred && err == nil {
-			return biscuitBytes, true
+		if node != nil {
+			biscuitBytes, isMeshCred, err := node.resolveCallerCredential(r.Context(), bearer)
+			if isMeshCred {
+				if err != nil {
+					logger.Warnw("Sidecar caller rejected: invalid mesh credential", "header", hdr, "reason", err.Error())
+					return nil, false
+				}
+				return biscuitBytes, true
+			}
 		}
 	}
 	if fromLocalSocket(r) || sidecarToken == "" {
@@ -759,6 +799,26 @@ func handleNodeOAuthRevoke(node *AgentMeshNode, sidecarToken string, w http.Resp
 	if claims, vErr := node.VerifyLocalBiscuit(rawBiscuit); vErr == nil {
 		if !claims.Expiration.IsZero() {
 			expiry = claims.Expiration
+		}
+		isSealed := false
+		if b, _, uErr := identity.UnmarshalInbound(rawBiscuit); uErr == nil {
+			if _, sErr := b.Seal(rand.Reader); sErr != nil && strings.Contains(sErr.Error(), "already sealed") {
+				isSealed = true
+			}
+		}
+		isRouter := slices.Contains(claims.Roles, api.RoleRouter)
+		isForeignStanding := false
+		if len(claims.TaskRules) == 0 {
+			localPID, pErr := node.localPeerID()
+			if pErr != nil || localPID == "" || claims.ClientPeerID != localPID.String() {
+				isForeignStanding = true
+			}
+		}
+		if isSealed || isRouter || isForeignStanding {
+			if _, ok := authenticateSidecarCaller(node, sidecarToken, r); !ok {
+				writeNodeOAuthError(w, http.StatusUnauthorized, "invalid_client", "caller authentication required to revoke this token")
+				return
+			}
 		}
 	} else if _, ok := authenticateSidecarCaller(node, sidecarToken, r); !ok {
 		// Allow revoking an already-revoked token idempotently if its signature is valid.
@@ -849,7 +909,7 @@ func handleOAuthProtectedResource(node *AgentMeshNode, w http.ResponseWriter, r 
 		Resource:               nodeBaseURL(node, r) + "/mcp",
 		AuthorizationServers:   authServers,
 		BearerMethodsSupported: []string{"header"},
-		ScopesSupported:        []string{"mcp", "inference", "egress", "a2a"},
+		ScopesSupported:        []string{"mcp", "inference", "egress", "a2a", "acp"},
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(meta)

@@ -15,6 +15,11 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,10 +27,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/standalone"
+	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -182,5 +190,175 @@ func TestResolveAdminToken(t *testing.T) {
 	t.Setenv("AGENTMESH_ADMIN_TOKEN", "")
 	if _, err := resolveAdminToken("", t.TempDir()); err == nil {
 		t.Error("expected an error when no admin token source exists")
+	}
+}
+
+func TestAdminTokenCreateRoleValidation(t *testing.T) {
+	cmds := newAdminSubcommands()
+	var tokenCmd *cobra.Command
+	for _, cmd := range cmds {
+		if cmd.Use == "token" {
+			tokenCmd = cmd
+			break
+		}
+	}
+	if tokenCmd == nil {
+		t.Fatal("token subcommand not found")
+	}
+
+	tokenCmd.SetArgs([]string{"create", "--role", "caller"})
+	err := tokenCmd.Execute()
+	if err == nil {
+		t.Fatal("expected error for invalid role caller, got nil")
+	}
+	if !strings.Contains(err.Error(), "bootstrap tokens only enroll component types") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+
+	tokenCmd.SetArgs([]string{"create", "--role", "analyst"})
+	err = tokenCmd.Execute()
+	if err == nil {
+		t.Fatal("expected error for invalid role analyst, got nil")
+	}
+	if !strings.Contains(err.Error(), "bootstrap tokens only enroll component types") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestNewAdminHTTPClientCACert(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	certDER, err := x509.ParseCertificate(ts.TLS.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatalf("parse test server cert: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER.Raw})
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+
+	// Reject --ca-cert combined with plaintext http://.
+	if _, err := newAdminHTTPClient("http://127.0.0.1:8080", caPath, false); err == nil {
+		t.Fatal("newAdminHTTPClient with http:// and --ca-cert: got nil, want error")
+	}
+
+	// Reject missing CA file.
+	if _, err := newAdminHTTPClient(ts.URL, filepath.Join(t.TempDir(), "missing.pem"), false); err == nil {
+		t.Fatal("newAdminHTTPClient with missing CA: got nil, want error")
+	}
+
+	// Succeed against private-CA HTTPS server when --ca-cert matches.
+	client, err := newAdminHTTPClient(ts.URL, caPath, false)
+	if err != nil {
+		t.Fatalf("newAdminHTTPClient: %v", err)
+	}
+	resp, err := client.Get(ts.URL)
+	if err != nil {
+		t.Fatalf("GET with --ca-cert: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestAdminClientTransportGuardAndNoRedirects verifies R3-S05-03:
+// plaintext non-loopback http:// is refused unless --insecure-control-plane is
+// set, and HTTP redirects never replay the admin bearer token.
+func TestAdminClientTransportGuardAndNoRedirects(t *testing.T) {
+	if _, err := newAdminHTTPClient("http://198.51.100.10:8080", "", false); !errors.Is(err, api.ErrInsecureControlPlaneURL) {
+		t.Fatalf("plaintext non-loopback err = %v, want %v", err, api.ErrInsecureControlPlaneURL)
+	}
+	if _, err := newAdminHTTPClient("http://198.51.100.10:8080", "", true); err != nil {
+		t.Fatalf("plaintext non-loopback with allowInsecure=true: %v", err)
+	}
+
+	var leakedAuth atomic.Bool
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			leakedAuth.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sink.Close()
+
+	redirector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sink.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	certDER, err := x509.ParseCertificate(redirector.TLS.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER.Raw}), 0o600); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
+	hc, err := newAdminHTTPClient(redirector.URL, caPath, false)
+	if err != nil {
+		t.Fatalf("newAdminHTTPClient: %v", err)
+	}
+	ac := &adminClient{client: hc, server: redirector.URL, token: "super-secret-admin"}
+	if _, err := ac.listTokens(); err == nil {
+		t.Fatal("listTokens on 302 redirect: got nil error, want non-2xx error")
+	}
+	if leakedAuth.Load() {
+		t.Fatal("admin bearer token leaked across HTTPS->HTTP redirect")
+	}
+}
+
+// TestPrintBootEnrollQRRequiresExternallyReachableHTTPS verifies R3-S05-04:
+// phone QR codes are skipped for loopback http:// and loopback https:// URLs.
+func TestPrintBootEnrollQRRequiresExternallyReachableHTTPS(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"http://127.0.0.1:8080", false},
+		{"http://0.0.0.0:8080", false},
+		{"http://localhost:8080", false},
+		{"https://127.0.0.1:8080", false},
+		{"https://localhost:8080", false},
+		{"https://[::1]:8080", false},
+		{"https://0.0.0.0:8080", false},
+		{"http://mesh.example.com", false},
+		{"https://mesh.example.com", true},
+		{"https://mesh.example.com:8443", true},
+	} {
+		if got := isExternallyReachableHTTPS(tc.raw); got != tc.want {
+			t.Errorf("isExternallyReachableHTTPS(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	srv, err := standalone.New(standalone.Options{
+		BindAddress: "127.0.0.1:0",
+		DataDir:     dir,
+	})
+	if err != nil {
+		t.Fatalf("standalone.New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	var buf bytes.Buffer
+	if err := printBootEnrollQRTo(ctx, &buf, srv, 1); err != nil {
+		t.Fatalf("printBootEnrollQRTo: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "Device enrollment QR skipped") {
+		t.Fatalf("expected skip message for loopback URL %q, got:\n%s", srv.PublicURL(), out)
+	}
+	if strings.Contains(out, "mesh://enroll") {
+		t.Fatalf("printed unreachable loopback QR URI for %q:\n%s", srv.PublicURL(), out)
 	}
 }

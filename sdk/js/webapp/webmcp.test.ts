@@ -60,6 +60,13 @@ test("WebMCP offers the stdio server's five tools, with the same schemas, to sig
     listed.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
   );
   assert.equal(registered.length, 5);
+  assert.deepEqual(Object.fromEntries(registered.map((tool) => [tool.name, tool.annotations])), {
+    get_mesh_info: { readOnlyHint: true },
+    discover_remote_services: { readOnlyHint: true, untrustedContentHint: true },
+    find_remote_tools: { readOnlyHint: true, untrustedContentHint: true },
+    describe_remote_tool: { readOnlyHint: true, untrustedContentHint: true },
+    call_remote_tool: { consequentialHint: true, untrustedContentHint: true },
+  });
   assert.ok(signals.every((signal) => signal === controller.signal), "every registration ends with the caller's signal");
 
   const info = registered.find((tool) => tool.name === "get_mesh_info")!;
@@ -97,4 +104,23 @@ test("an agent's cancel stops that call on the mesh", async () => {
   cancel.abort(new Error("the agent cancelled"));
 
   assert.deepEqual((await pending).content, [{ type: "text", text: "the agent cancelled" }]);
+});
+
+test("registerWebMCPTools tolerates missing options.signal and null/undefined input", async () => {
+  const session = {
+    peerId: Identity.generate().peerId, routers: [], isHeldRouter: () => false,
+    node: { getPeers: () => [] },
+    async discover() { return []; },
+    async openMCP(): Promise<never> { throw new Error("not used"); },
+  };
+  const registered: Registered[] = [];
+  await registerWebMCPTools({ registerTool(tool) { registered.push(tool); } }, meshTools(session), new CallVerifier(() => [agent]), recorder(), new AbortController().signal);
+  const discover = registered.find((tool) => tool.name === "discover_remote_services")!;
+
+  const nullRes = await discover.execute(undefined as unknown as Record<string, unknown>, {} as unknown as { signal: AbortSignal });
+  assert.equal(nullRes.isError, true);
+
+  const signed = await signCall(agent, "discover_remote_services", { type: "mcp" });
+  const okRes = await discover.execute(signed, {} as unknown as { signal: AbortSignal });
+  assert.equal(okRes.isError, undefined);
 });

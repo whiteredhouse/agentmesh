@@ -16,7 +16,9 @@ dependencies = [
     # HTTP/1.1 on a libp2p stream (/libp2p-http) and forwarding to a backend.
     "h11>=0.14",
     "httpx>=0.27",
-    "libp2p>=0.8.1,<0.9",
+    # 0.8.2: a reset stream raises StreamReset on read instead of reporting
+    # the end of the stream (libp2p/py-libp2p#1560).
+    "libp2p>=0.8.2,<0.9",
     "mcp>=2,<3",
     "multiaddr>=0.2",
     # py-libp2p requires protobuf<7; stay co-installable.
@@ -28,11 +30,10 @@ dependencies = [
 test = [
     "pytest>=8",
 ]
-# What examples/a2a_agent.py and examples/a2a_call.py need: the official A2A
-# SDK and a server to run its app on. Not a dependency of the package.
+# What examples/a2a_call.py needs: the official A2A SDK's client. Not a
+# dependency of the package.
 examples = [
-    "a2a-sdk[http-server]>=1.1",
-    "uvicorn>=0.30",
+    "a2a-sdk>=1.1",
 ]
 
 [project.urls]

@@ -15,23 +15,144 @@ the same for any mesh: replace the URL with your own control plane.
 
 ## 1. Install
 
-On Linux and macOS, the install script downloads the latest release and
-places the binaries in `/usr/local/bin`:
+All official install scripts verify SHA-256 checksums against `checksums.txt`
+before installing.
+
+### macOS
+
+**Option A — Homebrew (recommended; includes `brew services` and builds native `agentmesh-tray`):**
+
+```bash
+brew tap google/agentmesh https://github.com/google/agentmesh
+brew install agentmesh
+brew services start agentmesh
+agentmesh-tray &
+```
+
+*(Pass `--HEAD` to `brew install` if you want the latest `main` build ahead of a release tag.)*
+
+**Option B — Shell installer:**
 
 ```bash
 curl -sL https://google.github.io/agentmesh/install.sh | bash
+agentmesh-node init --service
+agentmesh-tray &
 ```
 
-With a Go toolchain, you can build from source instead:
+Installs `agentmesh-node`, `agentmesh-tray`, `agentmesh-one`, `mcp-client`, and
+friends into `/usr/local/bin` (override with `AGENTMESH_INSTALL_DIR`).
+
+### Linux
+
+**Option A — Native distro package (recommended for Debian, Ubuntu, Fedora, RHEL, Alpine):**
+
+Download the `.deb`, `.rpm`, or `.apk` package for `amd64` or `arm64` from the
+[releases page](https://github.com/google/agentmesh/releases):
+
+```bash
+# Debian / Ubuntu:
+sudo apt install ./agentmesh_*_amd64.deb
+
+# Fedora / RHEL:
+sudo dnf install ./agentmesh-*.x86_64.rpm
+
+# Alpine:
+sudo apk add --allow-untrusted ./agentmesh_*_x86_64.apk
+```
+
+The package installs `agentmesh-node`, `agentmesh-tray`, `agentmesh-control-plane`,
+`agentmesh-router`, `agentmesh-one`, and `agentmesh-console` in `/usr/bin`, the
+`systemd --user` service unit at `/usr/lib/systemd/user/agentmesh-node.service`,
+and the portable Agent Plugins v1.0.0 package at `/usr/share/agentmesh/plugin/`.
+Enable the user service and launch the tray:
+
+```bash
+systemctl --user enable --now agentmesh-node.service
+agentmesh-tray &
+```
+
+*(On GNOME desktops, ensure the AppIndicator / StatusNotifierItem extension is
+enabled so system tray icons appear in the top bar.)*
+
+**Option B — Signed APT / DNF repository (automatic `apt upgrade` / `dnf upgrade`):**
+
+Install from the signed repositories published at `google.github.io/agentmesh`:
+
+```bash
+# Debian / Ubuntu (APT):
+curl -fsSL https://google.github.io/agentmesh/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/agentmesh-archive-keyring.gpg
+curl -fsSL https://google.github.io/agentmesh/apt/agentmesh.sources | sudo tee /etc/apt/sources.list.d/agentmesh.sources >/dev/null
+sudo apt update && sudo apt install agentmesh
+
+# Fedora / RHEL (DNF):
+sudo curl -fsSL https://google.github.io/agentmesh/rpm/agentmesh.repo -o /etc/yum.repos.d/agentmesh.repo
+sudo dnf install agentmesh
+```
+
+**Option C — Shell installer (any Linux distro):**
+
+```bash
+curl -sL https://google.github.io/agentmesh/install.sh | bash
+agentmesh-node init --service      # installs ~/.config/systemd/user/agentmesh-node.service
+agentmesh-tray &
+```
+
+### Windows
+
+**Option A — Scoop:**
+
+```powershell
+scoop install agentmesh
+# or from the repository bucket directly:
+# scoop bucket add agentmesh https://github.com/google/agentmesh
+# scoop install agentmesh/agentmesh
+```
+
+**Option B — PowerShell installer (includes `agentmesh-tray.exe`):**
+
+Run in PowerShell (5.1+ or PowerShell 7+):
+
+```powershell
+irm https://google.github.io/agentmesh/install.ps1 | iex
+```
+
+Installs `agentmesh-node.exe`, `agentmesh-tray.exe`, and companion tools into
+`%LOCALAPPDATA%\AgentMesh\bin` and adds that folder to your user `PATH`
+(override with `$env:AGENTMESH_INSTALL_DIR`). Then register the user-level logon
+service (no administrator elevation required) and launch the system tray:
+
+```powershell
+agentmesh-node init --service
+agentmesh-tray
+```
+
+### Build from source
+
+With Go 1.26+:
 
 ```bash
 go install github.com/google/agentmesh/cmd/agentmesh-node@latest
+go install github.com/google/agentmesh/cmd/agentmesh-tray@latest
 go install github.com/google/agentmesh/cmd/mcp-client@latest
 ```
 
-On Windows, download `agentmesh_Windows_x86_64.zip` from the
-[releases page](https://github.com/google/agentmesh/releases) and put `agentmesh-node.exe`
-on your `PATH`.
+### Optional: start immediately as a local LLM gateway (no mesh required)
+
+If you want to wrap coding agents (`agy`, `claude`, `codex`, `gemini`) with
+multi-provider routing, trust-zone switching (`public`, `mesh`, `both`,
+`offline`), and token/spend tracking before joining a control plane, run:
+
+```bash
+agentmesh-node init --service         # detect CLIs/keys/Ollama, install skills, enable OS background service
+agentmesh-tray &                      # optional: desktop menu bar / system tray switcher
+agentmesh-node wrap -- agy            # or claude, codex, gemini
+agentmesh-node usage --by zone        # view tokens, public spend, and avoided spend
+```
+
+You can hot-attach the running gateway to a mesh control plane at any time with
+`agentmesh-node join <url>` without restarting your agent. See the
+[Local-first LLM gateway guide](../../guides/llm-gateway/) for full options and
+a recorded walkthrough.
 
 ## 2. Enroll with a control plane
 
@@ -86,10 +207,17 @@ address of the running node and exits.
 
 ## 4. Call a tool on the mesh
 
-The node's local API is an MCP server. `mcp-client` is installed together
-with `agentmesh-node` and is the quickest way to talk to it. `mcp-client`
-reads the token from `AGENTMESH_API_TOKEN` or from the file named by
-`-token-path`. Export the token once:
+The node's local API is an MCP server. `mcp-client` is included with the shell
+installers (`install.sh` / `install.ps1`) and `go install`, and is the quickest
+way to talk to it from the command line. If you installed via Homebrew
+(`agentmesh-node`, `agentmesh-one`, `agentmesh-tray`), `.deb`/`.rpm`/`.apk`
+(which omit `mcp-client`), or Scoop (`agentmesh-node.exe`, `agentmesh-one.exe`),
+either install `mcp-client` with
+`go install github.com/google/agentmesh/cmd/mcp-client@latest` or connect any
+MCP client (see [Connecting agents](../../guides/connecting-agents/)).
+
+`mcp-client` reads the token from `AGENTMESH_API_TOKEN` or from the file named
+by `-token-path`. Export the token once:
 
 ```bash
 export AGENTMESH_API_TOKEN=$(cat ~/.config/agentmesh/api-token)
@@ -152,8 +280,9 @@ agentmesh-node skill install
 ```
 
 This writes `SKILL.md` into the directories that the common agent harnesses
-read: `~/.claude/skills/agentmesh/` for Claude Code and Claude Desktop, and
-`~/.gemini/config/skills/agentmesh/` for Antigravity. Then register the node's
+read: `~/.claude/skills/agentmesh/` for Claude Code and Claude Desktop,
+`~/.gemini/config/skills/agentmesh/` for Antigravity, and
+`~/.codex/skills/agentmesh/` for Codex CLI. Then register the node's
 MCP endpoint with your agent. [Connecting agents](../../guides/connecting-agents/)
 has the configuration for each client.
 
@@ -182,6 +311,9 @@ Both commands refuse to run while a node is up. Stop the node first with the
 
 ## Next
 
+- [Local-first LLM gateway](../../guides/llm-gateway/) wraps Claude Code, Codex
+  CLI, and Gemini CLI with trust-zone switching, usage tracking, and hot mesh
+  attach.
 - [Your own mesh](../your-own-mesh/) runs a control plane and router on your
   laptop in one command.
 - [Exposing services](../../guides/exposing-services/) publishes a tool or a

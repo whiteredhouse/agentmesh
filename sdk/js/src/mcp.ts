@@ -21,8 +21,8 @@ import { lpStream } from "@libp2p/utils";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { JSONRPCMessageSchema, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
-import { AUTH_HANDSHAKE_TIMEOUT_MS, AuthRejectedError, MAX_AUTH_FRAME_BYTES, MCP_PROTOCOL } from "./auth.ts";
+import { JSONRPCMessageSchema, type JSONRPCMessage, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { AUTH_HANDSHAKE_TIMEOUT_MS, AuthRejectedError, MAX_AUTH_FRAME_BYTES, MCP_PROTOCOL, STREAM_CLOSE_TIMEOUT_MS } from "./auth.ts";
 import { BiscuitVerificationError, requirePublish, requireRole, verifyPeerBiscuit, type VerifiedBiscuit } from "./biscuit.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 import { decodeAuthFrame, decodeAuthResponse } from "./credential.ts";
@@ -32,6 +32,32 @@ export const MAX_MCP_MESSAGE_BYTES = 8 * 1024 * 1024;
 
 /** The MCP client the SDK identifies itself as. */
 export const MCP_CLIENT_INFO = { name: "agent-mesh-sdk", version: "0.1.0" };
+
+const MAX_CATALOG_CURSORS = 256;
+
+/** Follow the provider's cursor while bounding the number of requests. */
+export async function listMCPTools(client: Client, signal?: AbortSignal, maxTools = Infinity): Promise<Tool[]> {
+  const tools: Tool[] = [];
+  const cursors = new Set<string>();
+  const options = signal === undefined ? undefined : { signal };
+  let cursor: string | undefined;
+  do {
+    signal?.throwIfAborted();
+    const page = await client.listTools(cursor === undefined ? {} : { cursor }, options);
+    if (tools.length + page.tools.length > maxTools) {
+      throw new Error(`provider exceeds ${maxTools} tools per service`);
+    }
+    for (const tool of page.tools) tools.push(tool);
+    cursor = page.nextCursor;
+    if (cursor !== undefined) {
+      if (cursors.has(cursor) || cursors.size >= MAX_CATALOG_CURSORS) {
+        throw new Error("provider returned an unbounded tool catalog");
+      }
+      cursors.add(cursor);
+    }
+  } while (cursor !== undefined);
+  return tools;
+}
 
 /**
  * A Transport for @modelcontextprotocol/sdk over a libp2p stream that has
@@ -44,10 +70,14 @@ export class StreamTransport implements Transport {
   readonly #lp: ReturnType<typeof lpStream>;
   readonly #stream: Stream;
   #closed = false;
+  #closing: Promise<void> | undefined;
 
   constructor(stream: Stream) {
     this.#stream = stream;
-    this.#lp = lpStream(stream, { maxDataLength: MAX_MCP_MESSAGE_BYTES });
+    this.#lp = lpStream(stream, {
+      maxDataLength: MAX_MCP_MESSAGE_BYTES,
+      maxBufferSize: MAX_MCP_MESSAGE_BYTES + 16,
+    });
   }
 
   async start(): Promise<void> {
@@ -67,10 +97,7 @@ export class StreamTransport implements Transport {
         this.onerror?.(err instanceof Error ? err : new Error(String(err)));
       }
     } finally {
-      if (!this.#closed) {
-        this.#closed = true;
-        this.onclose?.();
-      }
+      await this.close();
     }
   }
 
@@ -79,12 +106,17 @@ export class StreamTransport implements Transport {
   }
 
   async close(): Promise<void> {
-    if (this.#closed) {
-      return;
+    if (this.#closing !== undefined) {
+      return this.#closing;
     }
     this.#closed = true;
-    await this.#stream.close().catch(() => this.#stream.abort(new Error("mcp stream close failed")));
-    this.onclose?.();
+    this.#closing = (async () => {
+      await this.#stream
+        .close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) })
+        .catch(() => this.#stream.abort(new Error("mcp stream close failed")));
+      this.onclose?.();
+    })();
+    return this.#closing;
   }
 }
 
@@ -162,14 +194,17 @@ export async function openMCPSession(
   options: MCPSessionOptions = {},
   egressRequireLabels?: Record<string, string>,
 ): Promise<MCPSession> {
-  const signal = options.signal ?? AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS);
+  const timeoutSignal = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
   const stream = await conn.newStream(MCP_PROTOCOL, { signal, runOnLimitedConnection: true });
+  let rawStream: Stream;
   let provider: VerifiedBiscuit;
   try {
     // The handshake frames are small; the MCP messages after them are not.
     const auth = lpStream(stream, { maxDataLength: MAX_AUTH_FRAME_BYTES });
     await auth.write(frame, { signal });
     const resp = decodeAuthResponse((await auth.read({ signal })).subarray());
+    rawStream = auth.unwrap();
     if (!resp.success) {
       throw new AuthRejectedError(conn.remotePeer.toString(), resp.error || "no reason given");
     }
@@ -181,17 +216,25 @@ export async function openMCPSession(
     requireLabels(provider, options.requiredLabels);
     requireEgressLabels(provider, egressRequireLabels);
   } catch (err) {
-    await stream.close().catch(() => stream.abort(err instanceof Error ? err : new Error(String(err))));
+    await stream
+      .close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) })
+      .catch(() => stream.abort(err instanceof Error ? err : new Error(String(err))));
     if (err instanceof BiscuitVerificationError) {
       throw new AuthRejectedError(conn.remotePeer.toString(), `provider credential rejected: ${err.message}`);
     }
     throw err;
   }
 
-  const transport = new StreamTransport(stream);
+  const transport = new StreamTransport(rawStream);
   // The default validator, ajv, compiles schemas with new Function, which a page without unsafe-eval in its CSP refuses.
   const client = new Client(MCP_CLIENT_INFO, { jsonSchemaValidator: new CfWorkerJsonSchemaValidator() });
-  await client.connect(transport, { signal });
+  try {
+    await client.connect(transport, { signal });
+  } catch (err) {
+    await client.close().catch(() => {});
+    await transport.close().catch(() => {});
+    throw err;
+  }
   return {
     client,
     provider,

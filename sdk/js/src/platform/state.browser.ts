@@ -38,7 +38,10 @@ function openDatabase(name: string): Promise<IDBDatabase> {
 /** The store for a state location: a database named after it. */
 export function openState(location: string): StateStore {
   let db: Promise<IDBDatabase> | undefined;
-  const open = () => (db ??= openDatabase(location));
+  const open = () => (db ??= openDatabase(location).catch((error: unknown) => {
+    db = undefined;
+    throw error;
+  }));
   return {
     async read(name) {
       const tx = (await open()).transaction(STORE, "readonly");
@@ -47,11 +50,19 @@ export function openState(location: string): StateStore {
     },
     async write(name, data) {
       const tx = (await open()).transaction(STORE, "readwrite");
-      await request(tx.objectStore(STORE).put(new Uint8Array(data), name));
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB write transaction aborted"));
+        tx.objectStore(STORE).put(new Uint8Array(data), name);
+      });
     },
     async remove(name) {
       const tx = (await open()).transaction(STORE, "readwrite");
-      await request(tx.objectStore(STORE).delete(name));
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB delete transaction aborted"));
+        tx.objectStore(STORE).delete(name);
+      });
     },
   };
 }

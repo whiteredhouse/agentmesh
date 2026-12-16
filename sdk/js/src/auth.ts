@@ -12,18 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The /mesh/auth/1.0.0 handshake, both sides. One varint-length-prefixed
+// The client side of the /mesh/auth/1.0.0 handshake. One varint-length-prefixed
 // AuthFrame, one AuthResponse back; go-msgio framing on the Go side is
 // the same unsigned varint prefix lpStream uses.
 
-import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
+import { fromBinary } from "@bufbuild/protobuf";
 import type { Connection, Stream, StreamHandler } from "@libp2p/interface";
 import { lpStream } from "@libp2p/utils";
-import { BiscuitVerificationError, verifyPeerBiscuit, type VerifiedBiscuit } from "./biscuit.ts";
+import { verifyPeerBiscuit, type VerifiedBiscuit } from "./biscuit.ts";
 import { decodeAuthResponse } from "./credential.ts";
 import {
-  AuthFrameSchema,
-  AuthResponseSchema,
   RouterGoAwaySchema,
   RouterGoAway_Reason,
   type RouterGoAway,
@@ -31,12 +29,15 @@ import {
 
 export const AUTH_PROTOCOL = "/mesh/auth/1.0.0";
 export const MCP_PROTOCOL = "/mesh/mcp/1.0.0";
+export const ACP_PROTOCOL = "/mesh/acp/1.0.0";
 export const GOAWAY_PROTOCOL = "/mesh/goaway/1.0.0";
 
 /** The first frame on a stream is capped, as msgio.NewVarintReaderSize(s, 64 KiB). */
 export const MAX_AUTH_FRAME_BYTES = 64 * 1024;
 /** How long either side waits for the other's frame. */
 export const AUTH_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** Bounds a graceful stream close before falling back to abort. */
+export const STREAM_CLOSE_TIMEOUT_MS = 2_000;
 
 /** The go-away message on /mesh/goaway/1.0.0 is capped at 1 KiB, with a 5s read timeout. */
 export const MAX_GOAWAY_MESSAGE_BYTES = 1024;
@@ -79,56 +80,8 @@ export async function authenticateWithPeer(conn: Connection, frame: Uint8Array, 
     // Discovery names whoever answered; only this says the peer is enrolled.
     return await verifyPeerBiscuit(resp.biscuit, conn.remotePeer.toString(), trustedKeys);
   } finally {
-    await stream.close().catch(() => stream.abort(new Error("auth stream close failed")));
+    await stream.close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) }).catch(() => stream.abort(new Error("auth stream close failed")));
   }
-}
-
-export interface AuthServerOptions {
-  /** This member's current biscuit, read per handshake so a refresh takes effect. */
-  ownBiscuit(): Uint8Array;
-  trustedKeys(): Uint8Array[];
-  /** Peers the control plane has banned; a banned peer's frame gets no answer. */
-  isBanned?(peerId: string): boolean;
-  /** Called with every peer that passes; the session keeps the admitted set. */
-  onAuthenticated?(peerId: string, verified: VerifiedBiscuit): void;
-}
-
-/** Options for libp2p.handle() so the handshake also runs over relayed connections. */
-export const AUTH_HANDLER_OPTIONS = { runOnLimitedConnection: true };
-
-/**
- * Server side of /mesh/auth/1.0.0, mirroring agentmesh-node's HandleAuthHandshake:
- * verify the caller's biscuit against the control plane keys and its
- * connection peer ID, then answer with our own. A failed verification gets
- * no answer, only a closed stream, as on the Go side.
- */
-export function authStreamHandler(options: AuthServerOptions): StreamHandler {
-  return async (stream: Stream, connection: Connection) => {
-    const peerId = connection.remotePeer.toString();
-    const signal = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS);
-    try {
-      const lp = framed(stream);
-      const frame = fromBinary(AuthFrameSchema, (await lp.read({ signal })).subarray());
-      if (options.isBanned?.(peerId) === true) {
-        stream.log?.("auth handshake from %s refused: peer is revoked", peerId);
-        return;
-      }
-      let verified: VerifiedBiscuit;
-      try {
-        verified = await verifyPeerBiscuit(frame.biscuit, peerId, options.trustedKeys());
-      } catch (err) {
-        if (err instanceof BiscuitVerificationError) {
-          stream.log?.("auth handshake from %s refused: %s", peerId, err.message);
-          return;
-        }
-        throw err;
-      }
-      options.onAuthenticated?.(peerId, verified);
-      await lp.write(toBinary(AuthResponseSchema, create(AuthResponseSchema, { success: true, biscuit: options.ownBiscuit() })), { signal });
-    } finally {
-      await stream.close().catch(() => stream.abort(new Error("auth stream close failed")));
-    }
-  };
 }
 
 /** Returns the canonical proto enum name for a RouterGoAway_Reason value. */
@@ -191,7 +144,7 @@ export function goAwayStreamHandler(options: GoAwayServerOptions): StreamHandler
       stream.abort(err instanceof Error ? err : new Error(String(err)));
       return;
     }
-    await stream.close().catch(() => stream.abort(new Error("goaway stream close failed")));
+    await stream.close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) }).catch(() => stream.abort(new Error("goaway stream close failed")));
     const retryAfterMs = clampGoAwayRetryAfterMs(msg);
     await options.onGoAway(peerId, msg, retryAfterMs);
   };

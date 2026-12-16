@@ -78,6 +78,23 @@ var (
 		},
 	)
 
+	// tlsCertExpiryTimestampSeconds reports the Unix expiration timestamp of
+	// the active server TLS leaf certificate when --tls-cert is configured.
+	tlsCertExpiryTimestampSeconds = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "agentmesh_control_plane_tls_cert_expiry_timestamp_seconds",
+			Help: "Unix timestamp at which the active control-plane server TLS certificate expires",
+		},
+	)
+
+	// tlsCertReloadErrors counts failed hot-reload attempts of --tls-cert / --tls-key.
+	tlsCertReloadErrors = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "agentmesh_control_plane_tls_reload_errors_total",
+			Help: "Times the control-plane TLS certificate/key pair could not be reloaded; the active certificate was kept",
+		},
+	)
+
 	// memberAuthRefusalsTotal counts the member credentials presented on a
 	// mesh endpoint that the control plane did not accept, by reason. A
 	// request with no credential is not counted: on /oauth/token that is
@@ -193,10 +210,11 @@ type meshStateCollector struct {
 	timeout time.Duration
 	now     func() time.Time
 
-	mu        sync.Mutex
-	fetchedAt time.Time
-	snapshot  meshSnapshot
-	ok        bool
+	mu          sync.Mutex
+	fetchedAt   time.Time
+	lastAttempt time.Time
+	snapshot    meshSnapshot
+	ok          bool
 
 	nodesDesc        *prometheus.Desc
 	usersDesc        *prometheus.Desc
@@ -299,7 +317,7 @@ func (c *meshStateCollector) Collect(ch chan<- prometheus.Metric) {
 	defer c.mu.Unlock()
 
 	now := c.now()
-	if now.Sub(c.fetchedAt) >= c.ttl {
+	if c.lastAttempt.IsZero() || now.Sub(c.lastAttempt) >= c.ttl {
 		c.refresh(now)
 	}
 
@@ -350,9 +368,13 @@ func (c *meshStateCollector) refresh(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
 	defer cancel()
 
+	// Record the attempt timestamp regardless of outcome so repeated scrapes
+	// during a store outage respect the TTL cooldown instead of hammering a
+	// failing database. c.fetchedAt remains the last good sample time.
+	c.lastAttempt = now
 	snap, err := readMeshSnapshot(ctx, c.store, now)
 	if err != nil {
-		logger.Warnf("Mesh state metrics refresh failed: %v", err)
+		logger.Warnw("Mesh state metrics refresh failed", "error", err)
 		c.ok = false
 		return
 	}
@@ -377,12 +399,6 @@ func readMeshSnapshot(ctx context.Context, store storage.Store, now time.Time) (
 	for _, c := range counts {
 		snap.nodesByRoleState[[2]string{c.Role, string(c.State)}] = c.Count
 	}
-
-	users, err := store.ListUsers(ctx)
-	if err != nil {
-		return snap, err
-	}
-	snap.users = len(users)
 
 	// A count, not a list: the table holds one row per enrollment within the
 	// retention, tens of thousands on a busy mesh, and this runs every 30s.
@@ -425,6 +441,9 @@ func readMeshSnapshot(ctx context.Context, store storage.Store, now time.Time) (
 	if err != nil {
 		return snap, err
 	}
+	// Derive the user count from CountRows rather than loading every user row
+	// with ListUsers.
+	snap.users = int(snap.storageRows["users"])
 	snap.nextKeyRotation, err = store.NextKeyRotation(ctx)
 	if err != nil {
 		return snap, err

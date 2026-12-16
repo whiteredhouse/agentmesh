@@ -516,39 +516,79 @@ func TestOAuth21AuthorizationCodePKCEAndTokenExchange(t *testing.T) {
 		"email_verified": true,
 	})
 
-	// 1. Perform OAuth 2.1 Authorization Code + PKCE S256
+	// 1. Perform OAuth 2.1 Authorization Code + PKCE S256 via interactive consent GET -> POST
 	codeVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 	verifierHash := sha256.Sum256([]byte(codeVerifier))
 	codeChallenge := base64.RawURLEncoding.EncodeToString(verifierHash[:])
 
-	authForm := url.Values{
-		"response_type":         {"code"},
-		"client_id":             {"planner-ui"},
-		"code_challenge":        {codeChallenge},
-		"code_challenge_method": {"S256"},
-		"resource":              {"mcp://weather"},
-		"scope":                 {"tool:get_forecast"},
-		"actor_peer_id":         {nodePeerID.String()},
-		"state":                 {"xyz-123"},
-		"approve":               {"true"},
+	issueConsentCode := func(t *testing.T) map[string]string {
+		t.Helper()
+		q := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {"planner-ui"},
+			"code_challenge":        {codeChallenge},
+			"code_challenge_method": {"S256"},
+			"resource":              {"mcp://weather"},
+			"scope":                 {"tool:get_forecast"},
+			"actor_peer_id":         {nodePeerID.String()},
+			"state":                 {"xyz-123"},
+		}
+		getReq, _ := http.NewRequest(http.MethodGet, baseURL+"/oauth/authorize?"+q.Encode(), nil)
+		getReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+		getResp, err := http.DefaultClient.Do(getReq)
+		if err != nil {
+			t.Fatalf("GET /oauth/authorize: %v", err)
+		}
+		htmlBytes, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		if getResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /oauth/authorize returned %d: %s", getResp.StatusCode, string(htmlBytes))
+		}
+		if got := getResp.Header.Get("Cache-Control"); !strings.Contains(got, "no-store") {
+			t.Fatalf("Cache-Control = %q, want no-store", got)
+		}
+		if got := getResp.Header.Get("X-Frame-Options"); got != "DENY" {
+			t.Fatalf("X-Frame-Options = %q, want DENY", got)
+		}
+		if got := getResp.Header.Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") {
+			t.Fatalf("Content-Security-Policy = %q, want frame-ancestors 'none'", got)
+		}
+		if got := getResp.Header.Get("Content-Security-Policy"); strings.Contains(got, "form-action") {
+			t.Fatalf("Content-Security-Policy = %q, must not restrict form-action (breaks Chrome 302 callback redirect)", got)
+		}
+		htmlStr := string(htmlBytes)
+		if strings.Contains(htmlStr, aliceJWT) {
+			t.Fatal("GET /oauth/authorize consent HTML must not expose raw JWT")
+		}
+		consentTok := extractHiddenInput(t, htmlStr, "consent_token")
+		csrfTok := extractHiddenInput(t, htmlStr, "csrf_token")
+		postForm := url.Values{
+			"consent_token": {consentTok},
+			"csrf_token":    {csrfTok},
+			"approve":       {"true"},
+		}
+		postReq, _ := http.NewRequest(http.MethodPost, baseURL+"/oauth/authorize", strings.NewReader(postForm.Encode()))
+		postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for _, c := range getResp.Cookies() {
+			postReq.AddCookie(c)
+		}
+		postResp, err := http.DefaultClient.Do(postReq)
+		if err != nil {
+			t.Fatalf("POST /oauth/authorize: %v", err)
+		}
+		defer func() { _ = postResp.Body.Close() }()
+		if postResp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(postResp.Body)
+			t.Fatalf("POST /oauth/authorize returned %d: %s", postResp.StatusCode, string(body))
+		}
+		var payload map[string]string
+		if err := json.NewDecoder(postResp.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode code payload: %v", err)
+		}
+		return payload
 	}
-	authReq, _ := http.NewRequest(http.MethodPost, baseURL+"/oauth/authorize", strings.NewReader(authForm.Encode()))
-	authReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	authReq.Header.Set("Authorization", "Bearer "+aliceJWT)
 
-	authResp, err := http.DefaultClient.Do(authReq)
-	if err != nil {
-		t.Fatalf("POST /oauth/authorize: %v", err)
-	}
-	defer func() { _ = authResp.Body.Close() }()
-	if authResp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(authResp.Body)
-		t.Fatalf("POST /oauth/authorize returned %d: %s", authResp.StatusCode, string(body))
-	}
-	var codePayload map[string]string
-	if err := json.NewDecoder(authResp.Body).Decode(&codePayload); err != nil {
-		t.Fatalf("decode code payload: %v", err)
-	}
+	codePayload := issueConsentCode(t)
 	authCode := codePayload["code"]
 	if authCode == "" || codePayload["state"] != "xyz-123" {
 		t.Fatalf("unexpected authorize response: %v", codePayload)
@@ -571,12 +611,7 @@ func TestOAuth21AuthorizationCodePKCEAndTokenExchange(t *testing.T) {
 	}
 
 	// Issue a fresh code and redeem with the valid PKCE code_verifier.
-	authReq2, _ := http.NewRequest(http.MethodPost, baseURL+"/oauth/authorize", strings.NewReader(authForm.Encode()))
-	authReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	authReq2.Header.Set("Authorization", "Bearer "+aliceJWT)
-	authResp2, _ := http.DefaultClient.Do(authReq2)
-	_ = json.NewDecoder(authResp2.Body).Decode(&codePayload)
-	_ = authResp2.Body.Close()
+	codePayload = issueConsentCode(t)
 
 	tokForm := url.Values{
 		"grant_type":    {api.GrantTypeAuthorizationCode},
@@ -1641,5 +1676,351 @@ func TestSTSTokenRefusesWhenEgressPolicyReadFails(t *testing.T) {
 				t.Fatalf("POST /sts/token with %d failing reads of the egress policy returned %d (aud %q), want %d", tc.failures, status, aud, tc.want)
 			}
 		})
+	}
+}
+
+func TestSTSTokenAndOAuthRejectCrossNodeStandingAndRouterBiscuits(t *testing.T) {
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	srv, store, baseURL := setupTestServer(t, issuer)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx := context.Background()
+	roles := []*api.PolicyRole{
+		{Name: api.RoleNode, AllowedServices: []string{"egress://bigquery.googleapis.com"}, AllowedTargets: []string{"*"}},
+	}
+	bindings := []*api.PolicyBinding{
+		{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}},
+	}
+	// Empty served_by: previously any enrolled peer could submit another peer's
+	// standing Member Biscuit observed on /mesh/auth and mint a border JWT as it.
+	egress := []*api.EgressDestination{{
+		Name: "bigquery.googleapis.com",
+		Broker: &api.CredentialBroker{Kind: &api.CredentialBroker_OidcFederation{
+			OidcFederation: &api.OIDCFederation{
+				TokenEndpoint: "https://sts.googleapis.com/v1/token",
+				Audience:      "https://bigquery.googleapis.com",
+			},
+		}},
+	}}
+	if err := store.SavePolicyDocument(ctx, roles, bindings, egress); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+
+	victimPriv, victimID, victimBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+	attackerPriv, attackerID, attackerBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+
+	victimSealed, err := identity.SealBiscuitForWire(victimBiscuit)
+	if err != nil {
+		t.Fatalf("SealBiscuitForWire: %v", err)
+	}
+
+	callSTS := func(callerPriv crypto.PrivKey, callerID peer.ID, callerAuth, submitted []byte) int {
+		t.Helper()
+		ts := time.Now().UnixMilli()
+		sig, err := callerPriv.Sign(api.STSTokenChallenge(callerID.String(), ts))
+		if err != nil {
+			t.Fatalf("sign STS challenge: %v", err)
+		}
+		reqBytes, _ := proto.Marshal(&api.STSTokenRequest{
+			Biscuit:            submitted,
+			Destination:        "bigquery.googleapis.com",
+			Audience:           "https://bigquery.googleapis.com",
+			ChallengeUnixMs:    ts,
+			ChallengeSignature: sig,
+		})
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/sts/token", bytes.NewReader(reqBytes))
+		req.Header.Set("Content-Type", "application/x-protobuf")
+		req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(callerAuth))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /sts/token: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Cross-node replay of victim's standing Member Biscuit (raw or sealed) is refused.
+	if status := callSTS(attackerPriv, attackerID, attackerBiscuit, victimSealed); status != http.StatusForbidden {
+		t.Fatalf("attacker replaying victim sealed Member Biscuit got %d, want 403", status)
+	}
+	if status := callSTS(attackerPriv, attackerID, attackerBiscuit, victimBiscuit); status != http.StatusForbidden {
+		t.Fatalf("attacker replaying victim unsealed Member Biscuit got %d, want 403", status)
+	}
+
+	// 2. Victim self-minting with its own standing Member Biscuit still succeeds.
+	if status := callSTS(victimPriv, victimID, victimBiscuit, victimBiscuit); status != http.StatusOK {
+		t.Fatalf("victim self-minting on /sts/token got %d, want 200", status)
+	}
+
+	// 3. Router Biscuit submitted inside req.Biscuit is refused on /sts/token and /oauth/token.
+	cpPriv, _, err := store.GetCurrentKey(ctx)
+	if err != nil {
+		t.Fatalf("GetCurrentKey: %v", err)
+	}
+	routerBiscuit, err := identity.MintBootstrapBiscuitToken(cpPriv, attackerID, api.RoleRouter, time.Now().Add(time.Hour), roles, nil)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken router: %v", err)
+	}
+	if status := callSTS(attackerPriv, attackerID, attackerBiscuit, routerBiscuit); status != http.StatusForbidden {
+		t.Fatalf("router Biscuit submitted to /sts/token got %d, want 403", status)
+	}
+
+	postOAuthExchange := func(authBiscuit, subjectBiscuit []byte) int {
+		t.Helper()
+		form := url.Values{
+			"grant_type":         {api.GrantTypeTokenExchange},
+			"subject_token":      {base64.StdEncoding.EncodeToString(subjectBiscuit)},
+			"subject_token_type": {api.TokenTypeBiscuit},
+			"resource":           {"egress://bigquery.googleapis.com"},
+		}
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if len(authBiscuit) > 0 {
+			req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(authBiscuit))
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /oauth/token: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if status := postOAuthExchange(nil, victimBiscuit); status != http.StatusForbidden {
+		t.Fatalf("unauthenticated /oauth/token with standing Member Biscuit got %d, want 403", status)
+	}
+	if status := postOAuthExchange(attackerBiscuit, victimBiscuit); status != http.StatusForbidden {
+		t.Fatalf("cross-node /oauth/token with victim Member Biscuit got %d, want 403", status)
+	}
+	if status := postOAuthExchange(attackerBiscuit, routerBiscuit); status != http.StatusForbidden {
+		t.Fatalf("/oauth/token with router Biscuit got %d, want 403", status)
+	}
+	if status := postOAuthExchange(victimBiscuit, victimBiscuit); status != http.StatusOK {
+		t.Fatalf("self-authenticated /oauth/token with own Member Biscuit got %d, want 200", status)
+	}
+}
+
+func TestSTSTokenValidatesAndNormalizesDestination(t *testing.T) {
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	srv, store, baseURL := setupTestServer(t, issuer)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx := context.Background()
+	roles := []*api.PolicyRole{
+		{Name: api.RoleNode, AllowedServices: []string{"egress://*.allowed.com", "egress://bigquery.googleapis.com"}, AllowedTargets: []string{"*"}},
+	}
+	bindings := []*api.PolicyBinding{
+		{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}},
+	}
+	if err := store.SavePolicyDocument(ctx, roles, bindings, nil); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+
+	nodePriv, nodeID, nodeBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+
+	// Invalid / forged destinations must fail closed with 400 Bad Request even
+	// when they match a wildcard suffix rule like egress://*.allowed.com.
+	for _, bad := range []string{
+		"victim.com/.allowed.com",
+		"victim.com#.allowed.com",
+		"victim.com?.allowed.com",
+		"api.allowed.com:443",
+		"api.allowed.com/",
+		"egress://",
+		".",
+		"127.0.0.1",
+	} {
+		t.Run("reject_"+bad, func(t *testing.T) {
+			status, aud := postSTSToken(t, baseURL, nodePriv, nodeID, nodeBiscuit, bad, "")
+			if status != http.StatusBadRequest {
+				t.Fatalf("POST /sts/token destination=%q got %d (aud %q), want 400", bad, status, aud)
+			}
+		})
+	}
+
+	// Valid non-canonical host spellings must normalize to the exact canonical host
+	// for both policy/TAR evaluation and audience resolution.
+	for _, good := range []string{
+		"egress://bigquery.googleapis.com",
+		"BIGQUERY.GOOGLEAPIS.COM",
+		"bigquery.googleapis.com.",
+	} {
+		t.Run("accept_"+good, func(t *testing.T) {
+			status, aud := postSTSToken(t, baseURL, nodePriv, nodeID, nodeBiscuit, good, "")
+			if status != http.StatusOK || aud != "https://bigquery.googleapis.com" {
+				t.Fatalf("POST /sts/token destination=%q got status=%d aud=%q, want 200 / https://bigquery.googleapis.com", good, status, aud)
+			}
+		})
+	}
+}
+
+type failingRevocationStore struct {
+	storage.Store
+	failIsRevoked   atomic.Bool
+	failListRevoked atomic.Bool
+	failSaveRevoked atomic.Bool
+	failSaveOIDC    atomic.Bool
+}
+
+func (f *failingRevocationStore) IsBiscuitRevoked(ctx context.Context, id string, now time.Time) (bool, error) {
+	if f.failIsRevoked.Load() {
+		return false, errors.New("db unavailable")
+	}
+	return f.Store.IsBiscuitRevoked(ctx, id, now)
+}
+
+func (f *failingRevocationStore) ListRevokedBiscuits(ctx context.Context, now time.Time) (map[string]time.Time, error) {
+	if f.failListRevoked.Load() {
+		return nil, errors.New("db unavailable")
+	}
+	return f.Store.ListRevokedBiscuits(ctx, now)
+}
+
+func (f *failingRevocationStore) SaveRevokedBiscuit(ctx context.Context, revID string, expiry time.Time) error {
+	if f.failSaveRevoked.Load() {
+		return errors.New("db unavailable")
+	}
+	return f.Store.SaveRevokedBiscuit(ctx, revID, expiry)
+}
+
+func (f *failingRevocationStore) SaveInitialOIDCKey(ctx context.Context, kid string, privKey, pubKey []byte) error {
+	if f.failSaveOIDC.Load() {
+		return errors.New("db unavailable")
+	}
+	return f.Store.SaveInitialOIDCKey(ctx, kid, privKey, pubKey)
+}
+
+func TestSTSRevocationAndOIDCKeyringFailClosedOnStoreErrors(t *testing.T) {
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	dbPath := filepath.Join(t.TempDir(), "cp.db")
+	sqlStore, err := storage.NewSQLStore("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLStore: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlStore.Close() })
+
+	// 1. Failing SaveInitialOIDCKey must return an error rather than running with an ephemeral key.
+	failInit := &failingRevocationStore{Store: sqlStore}
+	failInit.failSaveOIDC.Store(true)
+	if _, err := NewLocalES256SignerWithStore(failInit); err == nil {
+		t.Fatal("NewLocalES256SignerWithStore succeeded despite SaveInitialOIDCKey error, want error")
+	}
+
+	// 2. Start control plane backed by failingRevocationStore and verify /sts/token fails closed (500).
+	store := &failingRevocationStore{Store: sqlStore}
+	srv, err := NewServer(Options{
+		ListenAddr:            "127.0.0.1:0",
+		DriverName:            "sqlite",
+		DataSourceName:        dbPath,
+		OIDCIssuer:            issuer,
+		AllowedAudiences:      []string{"agentmesh-audience"},
+		LeaseDuration:         10 * time.Second,
+		KeyRotationInterval:   12 * time.Hour,
+		KeyGracePeriod:        10 * time.Minute,
+		InsecureSkipTLSVerify: true,
+		BiscuitTimeout:        10 * time.Second,
+	}, store)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	baseURL := "http://" + srv.listener.Addr().String()
+
+	ctx := context.Background()
+	if err := store.SavePolicyDocument(ctx,
+		[]*api.PolicyRole{{Name: api.RoleNode, AllowedServices: []string{"egress://bigquery.googleapis.com"}, AllowedTargets: []string{"*"}}},
+		[]*api.PolicyBinding{{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}},
+		nil,
+	); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+	nodePriv, nodeID, nodeBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+
+	store.failIsRevoked.Store(true)
+	if status, _ := postSTSToken(t, baseURL, nodePriv, nodeID, nodeBiscuit, "bigquery.googleapis.com", ""); status != http.StatusInternalServerError {
+		t.Fatalf("POST /sts/token with failing IsBiscuitRevoked returned %d, want 500 (fail closed)", status)
+	}
+	store.failIsRevoked.Store(false)
+
+	store.failListRevoked.Store(true)
+	if _, err := srv.listRevokedBiscuitIDs(ctx, nil); err == nil {
+		t.Fatal("listRevokedBiscuitIDs succeeded despite ListRevokedBiscuits DB error, want error")
+	}
+	store.failListRevoked.Store(false)
+
+	store.failSaveRevoked.Store(true)
+	if _, err := srv.RevokeBiscuitToken(nodeBiscuit, time.Now().Add(time.Hour)); err == nil {
+		t.Fatal("RevokeBiscuitToken succeeded despite SaveRevokedBiscuit DB error, want error")
+	}
+}
+
+func extractHiddenInput(t *testing.T, htmlStr, name string) string {
+	t.Helper()
+	needle := `name="` + name + `" value="`
+	idx := strings.Index(htmlStr, needle)
+	if idx < 0 {
+		t.Fatalf("hidden input %q not found in consent HTML:\n%s", name, htmlStr)
+	}
+	rest := htmlStr[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		t.Fatalf("unterminated value for input %q in consent HTML", name)
+	}
+	return rest[:end]
+}
+
+func TestOAuthAllowedRedirectOriginsValidationAndPortNormalization(t *testing.T) {
+	srv := &Server{
+		config: Options{
+			OAuthAllowedRedirectOrigins: []string{
+				"https://App.Example.com",
+				"https://custom.example.com:8443/",
+			},
+		},
+	}
+	allowed := []string{
+		"http://127.0.0.1:8080/cb",
+		"https://localhost:3000/cb",
+		"https://app.example.com/callback",
+		"https://app.example.com:443/callback",
+		"https://custom.example.com:8443/oauth/done",
+	}
+	for _, u := range allowed {
+		if !srv.isValidOAuthRedirectURI(u) {
+			t.Errorf("isValidOAuthRedirectURI(%q) = false, want true", u)
+		}
+	}
+	denied := []string{
+		"http://app.example.com/callback",
+		"https://app.example.com:8443/callback",
+		"https://custom.example.com/oauth/done",
+		"https://evil.example.com/cb",
+	}
+	for _, u := range denied {
+		if srv.isValidOAuthRedirectURI(u) {
+			t.Errorf("isValidOAuthRedirectURI(%q) = true, want false", u)
+		}
+	}
+
+	// Startup Options.Validate must reject invalid OAuthAllowedRedirectOrigins.
+	for _, bad := range []string{
+		"http://app.example.com",
+		"https://app.example.com/only-this-path",
+		"https://user:pass@app.example.com",
+		"https://app.example.com?q=1",
+		"not-a-url",
+	} {
+		opts := Options{
+			DriverName:                  "sqlite",
+			DataSourceName:              ":memory:",
+			OAuthAllowedRedirectOrigins: []string{bad},
+		}
+		opts.Default()
+		if err := opts.Validate(); err == nil {
+			t.Errorf("Options.Validate(%q) = nil, want error", bad)
+		}
 	}
 }

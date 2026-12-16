@@ -23,11 +23,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/agentmesh/api"
 	"go.etcd.io/bbolt"
+	bbolterrors "go.etcd.io/bbolt/errors"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -561,12 +563,21 @@ func TestStore_ResetMeshIdentity(t *testing.T) {
 	}
 }
 func TestGetDefaultDataDir(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("AGENTMESH_DATA_DIR", "")
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpHome, ".config"))
+	t.Setenv("AppData", filepath.Join(tmpHome, "AppData", "Roaming"))
+
 	dir, err := GetDefaultDataDir()
 	if err != nil {
 		t.Fatalf("GetDefaultDataDir failed: %v", err)
 	}
 	if dir == "" {
 		t.Error("Expected non-empty directory path")
+	}
+	if !strings.HasPrefix(dir, tmpHome) {
+		t.Fatalf("GetDefaultDataDir = %q, expected path under isolated temp dir %q", dir, tmpHome)
 	}
 
 	custom := filepath.Join(t.TempDir(), "custom-agentmesh-dir")
@@ -658,5 +669,18 @@ func TestHasIdentityReadsLegacyStore(t *testing.T) {
 	}
 	if got, err := HasIdentity(dir); !got || err != nil {
 		t.Fatalf("HasIdentity(legacy store) = %t, %v; want true, nil", got, err)
+	}
+}
+
+func TestStore_LoadKeyPropagatesClosedDBError(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := store.LoadKey(); !errors.Is(err, bbolterrors.ErrDatabaseNotOpen) {
+		t.Fatalf("LoadKey on closed store = %v, want ErrDatabaseNotOpen", err)
 	}
 }
