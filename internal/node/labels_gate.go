@@ -312,10 +312,17 @@ func (n *AgentMeshNode) VerifyPeerLabels(ctx context.Context, peerID peer.ID, re
 // peerLabelGate is assigned once during construction and only read afterwards,
 // so it needs no lock here; lru.Cache is safe for concurrent use.
 func (n *AgentMeshNode) purgeLabelGateVerdicts() {
-	if n == nil || n.peerLabelGate == nil {
+	if n == nil {
 		return
 	}
-	n.peerLabelGate.Purge()
+	// A check still running under the previous policy is decided again
+	// (agentiscale fork).
+	n.MeshPolicyMu.Lock()
+	n.peerLabelGateGen.Add(1)
+	n.MeshPolicyMu.Unlock()
+	if n.peerLabelGate != nil {
+		n.peerLabelGate.Purge()
+	}
 }
 
 // VerifyProvider ensures the peer is a provider this node may send a request

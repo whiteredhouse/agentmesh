@@ -956,3 +956,33 @@ func TestFilterDiscoveredProvidersByLabels_OrderDedupAndInvalid(t *testing.T) {
 		}
 	}
 }
+
+// A managed policy change, like a mesh policy change, decides a provider
+// check that was running under the previous policy again: the egress floor
+// it installs is part of what the provider must attest.
+func TestManagedPolicyChangeDecidesARunningCheckAgain(t *testing.T) {
+	node := &AgentMeshNode{BiscuitTimeout: 500 * time.Millisecond, nodeConfig: &NodeConfigComplete{}}
+	cache, err := lru.New[string, time.Time](8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.peerLabelGate = cache
+	if !node.rememberProvider("approved", node.peerLabelGateGen.Load()) {
+		t.Fatal("a check under the current policy was refused")
+	}
+
+	stale := node.peerLabelGateGen.Load()
+	node.SetManagedPolicy(&api.ManagedPolicy{MandatoryEgressFloor: map[string]string{"region": "eu"}})
+	if _, ok := cache.Get("approved"); ok {
+		t.Fatal("a verdict reached under the previous managed policy outlived it")
+	}
+	if node.rememberProvider("late", stale) {
+		t.Fatal("a check under the previous managed policy stood after the change")
+	}
+	if node.policyUnchanged(stale) {
+		t.Fatal("a refusal under the previous managed policy would stand after the change")
+	}
+	if !node.rememberProvider("fresh", node.peerLabelGateGen.Load()) {
+		t.Fatal("a check under the current policy was refused")
+	}
+}
