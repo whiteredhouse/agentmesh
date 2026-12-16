@@ -129,6 +129,24 @@ const (
 	// RoleControlPlane is the role the control plane's own peer presents to
 	// routers when it connects to publish events.
 	RoleControlPlane = "mesh:role:control-plane"
+)
+
+// ValidateBootstrapTokenRole validates that a bootstrap token requests a valid
+// component enrollment role (RoleNode or RoleRouter).
+//
+// RoleControlPlane is intentionally excluded: the control plane never enrolls
+// via a bootstrap token (it is the authority that validates them), and its role
+// is presented only by its own internal peer to routers to publish mesh events.
+// Any other name defines a custom access role which must be granted through
+// policy bindings (e.g. node:<peer-id>) rather than token enrollment.
+func ValidateBootstrapTokenRole(role string) error {
+	if role != RoleNode && role != RoleRouter {
+		return fmt.Errorf("invalid role %q: bootstrap tokens only enroll component types (%s or %s); custom access roles must be granted via policy bindings", role, RoleNode, RoleRouter)
+	}
+	return nil
+}
+
+const (
 
 	// FactUser defines the subject (username/userID) claim extracted from the OIDC token.
 	// Contains: biscuit.String(username)
@@ -212,6 +230,11 @@ const (
 	// ingress("a2a", "assistant", "edge"). Added by the verifier, never carried
 	// in a token.
 	FactIngress = "ingress"
+
+	// FactGrantedIngressDocuments permits a member to publish signed read-only
+	// ingress documents under its peer key in the mesh directory. Carried as
+	// granted_ingress_documents(true) (marker fact).
+	FactGrantedIngressDocuments = "granted_ingress_documents"
 
 	// FactGrantedTargetAllTypes allows target access to all network targets (unrestricted).
 	// Contains: biscuit.Bool(true) (marker fact)
@@ -480,9 +503,13 @@ var (
 	// fact covers both the service and the mode.
 	IngressPolicies []biscuit.Policy
 
+	// IngressDocumentPolicies decide whether a member may publish signed
+	// read-only ingress documents in the mesh directory.
+	IngressDocumentPolicies []biscuit.Policy
+
 	// BaselineSources is the Datalog text every variable above is parsed from.
-	// The SDKs embed this text (see hack/gen-sdk-datalog) so that a provider
-	// written in another language evaluates the same authorizer as agentmesh-node.
+	// The SDKs embed its publish policies (see hack/gen-sdk-datalog) so that a
+	// caller written in another language checks a provider as agentmesh-node does.
 	BaselineSources DatalogSources
 )
 
@@ -490,25 +517,27 @@ var (
 // item, in the form every Biscuit implementation parses.
 type DatalogSources struct {
 	// Policies are the service allow policies (BaselinePolicies).
-	Policies []string `json:"policies"`
+	Policies []string
 	// PublishPolicies decide whether a member may serve a service (PublishPolicies).
-	PublishPolicies []string `json:"publish_policies"`
+	PublishPolicies []string
 	// IngressPolicies decide whether a member may expose a service on router HTTP ingress (IngressPolicies).
-	IngressPolicies []string `json:"ingress_policies"`
+	IngressPolicies []string
+	// IngressDocumentPolicies decide whether a member may publish signed read-only ingress documents (IngressDocumentPolicies).
+	IngressDocumentPolicies []string
 	// Rules derive allow_network_target from target grants (BaselineRules).
-	Rules []string `json:"rules"`
+	Rules []string
 	// HTTPRules derive service grants from narrowed grants (BaselineHTTPRules).
-	HTTPRules []string `json:"http_rules"`
+	HTTPRules []string
 	// TargetFactRules map identity facts to target_fact (TargetFactRules).
-	TargetFactRules []string `json:"target_fact_rules"`
+	TargetFactRules []string
 	// ReplayCheck is BaselineReplayCheck.
-	ReplayCheck string `json:"replay_check"`
+	ReplayCheck string
 	// TargetCheck is BaselineTargetCheck.
-	TargetCheck string `json:"target_check"`
+	TargetCheck string
 	// TimeCheck is ControlPlaneStaticTimeCheck.
-	TimeCheck string `json:"time_check"`
+	TimeCheck string
 	// AllowIfTrue is AllowIfTruePolicy.
-	AllowIfTrue string `json:"allow_if_true"`
+	AllowIfTrue string
 }
 
 func init() {
@@ -581,6 +610,17 @@ func init() {
 			panic(fmt.Sprintf("failed to parse ingress policy %d: %v", i, err))
 		}
 		IngressPolicies = append(IngressPolicies, p)
+	}
+
+	BaselineSources.IngressDocumentPolicies = []string{
+		fmt.Sprintf(`allow if %s(true)`, FactGrantedIngressDocuments),
+	}
+	for i, pStr := range BaselineSources.IngressDocumentPolicies {
+		p, err := parser.FromStringPolicy(pStr)
+		if err != nil {
+			panic(fmt.Sprintf("failed to parse ingress documents policy %d: %v", i, err))
+		}
+		IngressDocumentPolicies = append(IngressDocumentPolicies, p)
 	}
 
 	// 2. Target Evaluation Rules

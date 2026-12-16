@@ -14,15 +14,14 @@
 
 """The libp2p host a member joins the mesh with, configured the way agentmesh-node's
 is (internal/node/node.go): TLS for the security protocol, which every peer
-offers first, Noise accepted beside it, and yamux the muxer. py-libp2p is
-trio-based, so everything here is trio async."""
+offers first, and yamux the muxer. py-libp2p is trio-based, so everything
+here is trio async."""
 
 from __future__ import annotations
 
+import logging
 import os
-import ssl
 from datetime import datetime, timedelta, timezone
-from typing import Sequence
 
 import multiaddr
 import trio
@@ -31,14 +30,13 @@ from cryptography.x509.oid import NameOID
 from libp2p import new_host
 from libp2p.abc import IHost, INetStream
 from libp2p.crypto.ed25519 import create_new_key_pair
-from libp2p.crypto.x25519 import create_new_key_pair as create_new_x25519_key_pair
 from libp2p.custom_types import TProtocol
+from libp2p.host.ping import ID as PING_PROTOCOL
+from libp2p.identity.identify_push.identify_push import ID_PUSH as IDENTIFY_PUSH_PROTOCOL
 from libp2p.network.config import ConnectionConfig
 from libp2p.network.swarm import Swarm
 from libp2p.peer.id import ID
 from libp2p.peer.peerinfo import PeerInfo, info_from_p2p_addr
-from libp2p.security.noise.transport import PROTOCOL_ID as NOISE_PROTOCOL_ID
-from libp2p.security.noise.transport import Transport as NoiseTransport
 from libp2p.security.tls.transport import PROTOCOL_ID as TLS_PROTOCOL_ID
 from libp2p.security.tls.transport import IdentityConfig, TLSTransport
 from libp2p.stream_muxer.yamux.yamux import PROTOCOL_ID as YAMUX_PROTOCOL_ID
@@ -46,6 +44,8 @@ from libp2p.stream_muxer.yamux.yamux import Yamux
 from multiaddr.resolvers import DNSResolver
 
 from .identity import Identity
+
+logger = logging.getLogger("agent_mesh")
 
 
 def _certificate_template() -> x509.CertificateBuilder:
@@ -65,33 +65,23 @@ def _certificate_template() -> x509.CertificateBuilder:
     )
 
 
-def create_mesh_host(identity: Identity, listen_addrs: Sequence[str] = ()) -> tuple[IHost, list[multiaddr.Multiaddr]]:
-    """Builds the host for `identity`. Run it with `async with host.run(addrs)`.
-    listen_addrs are for direct connections, e.g. "/ip4/0.0.0.0/tcp/0" or
-    "/ip4/0.0.0.0/tcp/0/ws"; an agent is normally reached through a router's
-    relay instead. The host dials TCP and WebSocket: the testnets' routers
-    listen on TCP, agentmesh-one's single port is a WebSocket listener."""
+def create_mesh_host(identity: Identity) -> IHost:
+    """Builds the host for `identity`. Run it with `async with host.run([])`:
+    a member listens nowhere. The host dials TCP and WebSocket: the testnets'
+    routers listen on TCP, agentmesh-one's single port is a WebSocket listener."""
     key_pair = create_new_key_pair(identity.seed)
     # No ALPN muxer list: py-libp2p's TLS transport advertises early muxer
     # negotiation but cannot complete it (Python's ssl has no ALPN select
     # callback), and go-libp2p then refuses the mux upgrade. Without it the
     # muxer is negotiated with multistream-select as before.
     tls = TLSTransport(key_pair, identity_config=IdentityConfig(cert_template=_certificate_template()))
-    # TLS first, as every Go peer and the JS SDK offer it; Noise accepted, so
-    # a member in a browser, which speaks Noise alone, is reached end to end
-    # through a relay. Both bind the connection to the peer ID.
-    noise = NoiseTransport(key_pair, noise_privkey=create_new_x25519_key_pair().private_key)
     host = new_host(
         key_pair=key_pair,
-        sec_opt={TLS_PROTOCOL_ID: tls, NOISE_PROTOCOL_ID: noise},
+        sec_opt={TLS_PROTOCOL_ID: tls},
         muxer_opt={TProtocol(YAMUX_PROTOCOL_ID): Yamux},
         enable_websocket=True,
-        # py-libp2p dials wss with certificate verification off unless given
-        # a context (libp2p/py-libp2p#1550); the system roots, as go-libp2p
-        # and js-libp2p use.
-        tls_client_config=ssl.create_default_context(),
-        # A member connects to its routers and to the peers it calls or that
-        # call it. py-libp2p's AutoConnector would otherwise dial every peer
+        # A member connects to its routers and to the peers it calls.
+        # py-libp2p's AutoConnector would otherwise dial every peer
         # in the peerstore every 30s while under 100 connections, including
         # addresses this host has no transport for and relay addresses it
         # dials as if direct.
@@ -99,15 +89,19 @@ def create_mesh_host(identity: Identity, listen_addrs: Sequence[str] = ()) -> tu
     )
     if str(host.get_id()) != identity.peer_id:
         raise RuntimeError(f"libp2p derived peer {host.get_id()} for identity {identity.peer_id}")
-    return host, [multiaddr.Multiaddr(a) for a in listen_addrs]
+    # py-libp2p serves these by default; a member answers only identify before the handshake.
+    host.remove_stream_handler(PING_PROTOCOL)
+    host.remove_stream_handler(IDENTIFY_PUSH_PROTOCOL)
+    return host
 
 
-# agentmesh-node's swarm dial timeout. py-libp2p has none of its own: a SYN to an
-# address nobody answers waits on the kernel, about two minutes, and is then
-# retried, and a provider record can name a pod a rollout just replaced. A
-# router the control plane lists may be unreachable from where a member runs
-# (a public address a network policy drops), and the routers' DHT names it as
-# a closer peer to every lookup.
+# agentmesh-node's swarm dial timeout: the budget for the whole connect,
+# retries included. py-libp2p bounds each transport dial on its own since 0.8.2
+# (ConnectionConfig.dial_timeout, 10s; 5s for a private address), and a
+# provider record can name a pod a rollout just replaced. A router the control
+# plane lists may be unreachable from where a member runs (a public address a
+# network policy drops), and the routers' DHT names it as a closer peer to
+# every lookup.
 DIAL_TIMEOUT = 15.0
 
 # How long open_stream waits for the close of a connection it gave up on.
@@ -135,6 +129,37 @@ async def dial(host: IHost, info: PeerInfo) -> None:
         raise ConnectionError(f"no connection to {info.peer_id} within {DIAL_TIMEOUT:g}s") from None
 
 
+async def close_stream_shielded(
+    stream: INetStream,
+    *,
+    timeout: float = HANGUP_GRACE,
+    context: str = "",
+) -> None:
+    """Closes a libp2p stream inside a shielded, time-bounded Trio cancel scope
+    so cancellation or timeouts never leak yamux stream slots."""
+    with trio.CancelScope(shield=True):
+        with trio.move_on_after(timeout):
+            try:
+                await stream.close()
+            except Exception:  # noqa: BLE001 - best-effort close on teardown
+                logger.debug("failed to close stream%s", f" ({context})" if context else "", exc_info=True)
+
+
+async def disconnect_peer_shielded(
+    host: IHost,
+    peer_id: ID,
+    *,
+    timeout: float = HANGUP_GRACE,
+) -> None:
+    """Disconnects a peer inside a shielded, time-bounded Trio cancel scope."""
+    with trio.CancelScope(shield=True):
+        with trio.move_on_after(timeout):
+            try:
+                await host.disconnect(peer_id)
+            except Exception:  # noqa: BLE001 - already gone
+                logger.debug("failed to disconnect peer %s", peer_id, exc_info=True)
+
+
 async def open_stream(host: IHost, peer_id: ID, protocol: TProtocol, timeout: float) -> INetStream:
     """host.new_stream bounded by a timeout. py-libp2p bounds the protocol
     negotiation but not the muxer, and a muxer that cannot open a stream
@@ -148,11 +173,7 @@ async def open_stream(host: IHost, peer_id: ID, protocol: TProtocol, timeout: fl
     except trio.TooSlowError:
         # Closing writes a GO_AWAY on the very connection that stalled; give
         # it a moment, then let the peer time the socket out on its own.
-        with trio.CancelScope(shield=True), trio.move_on_after(min(timeout, HANGUP_GRACE)):
-            try:
-                await host.disconnect(peer_id)
-            except Exception:  # noqa: BLE001 - already gone
-                pass
+        await disconnect_peer_shielded(host, peer_id, timeout=min(timeout, HANGUP_GRACE))
         raise ConnectionError(f"no {protocol} stream to {peer_id} within {timeout:g}s") from None
 
 

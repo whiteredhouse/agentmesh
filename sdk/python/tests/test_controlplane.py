@@ -233,7 +233,6 @@ def test_policy_rules_presents_biscuit_and_signs_policies_challenge():
     assert challenges.policies_challenge("peer1", 42) == b"mesh:policies:peer1:42"
     assert challenges.egress_challenge("peer1", 42) == b"mesh:egress:peer1:42"
     assert challenges.revocations_challenge("peer1", 42) == b"mesh:revocations:peer1:42"
-    assert challenges.nodes_catalog_challenge("peer1", 42) == b"mesh:nodes-catalog:peer1:42"
 
 
 def test_clock_skew_retries_once_using_response_date_header_and_does_not_retry_other_401s():
@@ -323,4 +322,89 @@ def test_keys_fetches_and_verifies_against_the_enrollment_key():
     assert client.keys([CP_KEY.public_key_raw]) == [CP_KEY.public_key_raw]
     with pytest.raises(ValueError, match="not signed by any trusted"):
         client.keys([Identity.generate().public_key_raw])
+
+
+def test_challenges_reject_boolean_timestamps():
+    for bad in (True, False):
+        with pytest.raises(ValueError, match="positive integer"):
+            challenges.enroll_challenge("12D3KooWtest", bad)
+        with pytest.raises(ValueError, match="positive integer"):
+            challenges.refresh_challenge("12D3KooWtest", bad)
+        with pytest.raises(ValueError, match="positive integer"):
+            challenges.policies_challenge("12D3KooWtest", bad)
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_urllib_transport_refuses_redirects_without_leaking_auth_headers(monkeypatch, code):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
+
+    sink_hits: list[dict] = []
+
+    class SinkHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            sink_hits.append({"method": "GET", "headers": dict(self.headers)})
+            self.send_response(200)
+            self.end_headers()
+
+        def do_POST(self):
+            sink_hits.append({"method": "POST", "headers": dict(self.headers)})
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    sink_server = HTTPServer(("127.0.0.1", 0), SinkHandler)
+    sink_port = sink_server.server_address[1]
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def _redirect(self):
+            self.send_response(code)
+            self.send_header("Location", f"http://127.0.0.1:{sink_port}/steal")
+            body = b"redirected"
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._redirect()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self._redirect()
+
+        def log_message(self, format, *args):
+            pass
+
+    redir_server = HTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redir_port = redir_server.server_address[1]
+
+    t_sink = threading.Thread(target=sink_server.serve_forever, daemon=True)
+    t_redir = threading.Thread(target=redir_server.serve_forever, daemon=True)
+    t_sink.start()
+    t_redir.start()
+    try:
+        identity = Identity.generate()
+        client = ControlPlaneClient(f"http://127.0.0.1:{redir_port}")
+        with pytest.raises(ControlPlaneError) as exc_refresh:
+            client.refresh(identity, BISCUIT)
+        assert exc_refresh.value.status == code
+
+        with pytest.raises(ControlPlaneError) as exc_policies:
+            client.policy_rules(identity, BISCUIT)
+        assert exc_policies.value.status == code
+
+        assert sink_hits == []
+    finally:
+        redir_server.shutdown()
+        redir_server.server_close()
+        sink_server.shutdown()
+        sink_server.server_close()
+        t_redir.join(timeout=5)
+        t_sink.join(timeout=5)
 

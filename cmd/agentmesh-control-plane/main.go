@@ -29,6 +29,7 @@ import (
 	"github.com/google/agentmesh/internal/pprofserver"
 	"github.com/google/agentmesh/internal/secrets"
 	"github.com/google/agentmesh/internal/storage"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/google/agentmesh/internal/version"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -36,32 +37,36 @@ import (
 )
 
 var (
-	bindAddress            string
-	pprofAddr              string
-	dbDriver               string
-	dbDSN                  string
-	dbDSNPath              string
-	issuerFlags            controlplane.IssuerFlags
-	oidcClientID           string
-	allowedAudiencesFlag   string
-	keyRotationInterval    time.Duration
-	keyGracePeriod         time.Duration
-	signingKeyPath         string
-	leaseDuration          time.Duration
-	dhtReplication         int
-	dhtReprovideInterval   time.Duration
-	biscuitTTL             time.Duration
-	oidcSessionTTL         time.Duration
-	workloadSessionTTL     time.Duration
-	nodeRetention          time.Duration
-	ephemeralNodeRetention time.Duration
-	meshReconnectInterval  time.Duration
-	adminTokenPath         string
-	stsIssuerURL           string
-	insecureSkipTLSVerify  bool
-	logLevel               string
-	logFormat              string
-	autoApproveEnrollment  bool
+	bindAddress                 string
+	tlsCertPath                 string
+	tlsKeyPath                  string
+	caCertPath                  string
+	pprofAddr                   string
+	dbDriver                    string
+	dbDSN                       string
+	dbDSNPath                   string
+	issuerFlags                 controlplane.IssuerFlags
+	oidcClientID                string
+	allowedAudiencesFlag        string
+	oauthAllowedRedirectOrigins []string
+	keyRotationInterval         time.Duration
+	keyGracePeriod              time.Duration
+	signingKeyPath              string
+	leaseDuration               time.Duration
+	dhtReplication              int
+	dhtReprovideInterval        time.Duration
+	biscuitTTL                  time.Duration
+	oidcSessionTTL              time.Duration
+	workloadSessionTTL          time.Duration
+	nodeRetention               time.Duration
+	ephemeralNodeRetention      time.Duration
+	meshReconnectInterval       time.Duration
+	adminTokenPath              string
+	stsIssuerURL                string
+	insecureSkipTLSVerify       bool
+	logLevel                    string
+	logFormat                   string
+	autoApproveEnrollment       bool
 )
 
 var logger = golog.Logger("agentmesh-control-plane-cli")
@@ -89,7 +94,7 @@ func main() {
 				logger.Fatalf("OIDC issuer is required (use --issuer or --workload-issuer flag)")
 			}
 			if insecureSkipTLSVerify {
-				logger.Warnf("--insecure-skip-tls-verify is set: identity provider TLS certificates are not verified, so anyone on the path to the provider can forge the identities this control plane admits. For development only.")
+				logger.Warn("--insecure-skip-tls-verify is set: identity provider TLS certificates are not verified, so anyone on the path to the provider can forge the identities this control plane admits. For development only.")
 			}
 
 			adminToken, err := secrets.FromPathOrEnv("admin-token", adminTokenPath, "AGENTMESH_ADMIN_TOKEN")
@@ -125,34 +130,37 @@ func main() {
 			}
 			defer func() {
 				if err := store.Close(); err != nil {
-					logger.Errorf("Failed to close database: %v", err)
+					logger.Errorw("Failed to close database", "error", err)
 				}
 			}()
 
 			opts := controlplane.Options{
-				ListenAddr:             bindAddress,
-				DriverName:             dbDriver,
-				DataSourceName:         dbDSN,
-				OIDCIssuer:             issuerFlags.OIDCIssuer(),
-				WorkloadIssuer:         issuerFlags.WorkloadIssuer(),
-				OIDCClientID:           oidcClientID,
-				AllowedAudiences:       auds,
-				LeaseDuration:          leaseDuration,
-				KeyRotationInterval:    keyRotationInterval,
-				KeyGracePeriod:         keyGracePeriod,
-				SigningKeyPath:         signingKeyPath,
-				DHTReplication:         dhtReplication,
-				DHTReprovideInterval:   dhtReprovideInterval,
-				InsecureSkipTLSVerify:  insecureSkipTLSVerify,
-				BiscuitTimeout:         10 * time.Second,
-				BiscuitTTL:             biscuitTTL,
-				OIDCSessionTTL:         oidcSessionTTL,
-				WorkloadSessionTTL:     workloadSessionTTL,
-				NodeRetention:          nodeRetention,
-				EphemeralNodeRetention: ephemeralNodeRetention,
-				AdminToken:             adminToken,
-				AutoApproveEnrollment:  autoApproveEnrollment,
-				STSIssuerURL:           stsIssuerURL,
+				ListenAddr:                  bindAddress,
+				TLSCertPath:                 tlsCertPath,
+				TLSKeyPath:                  tlsKeyPath,
+				DriverName:                  dbDriver,
+				DataSourceName:              dbDSN,
+				OIDCIssuer:                  issuerFlags.OIDCIssuer(),
+				WorkloadIssuer:              issuerFlags.WorkloadIssuer(),
+				OIDCClientID:                oidcClientID,
+				AllowedAudiences:            auds,
+				OAuthAllowedRedirectOrigins: oauthAllowedRedirectOrigins,
+				LeaseDuration:               leaseDuration,
+				KeyRotationInterval:         keyRotationInterval,
+				KeyGracePeriod:              keyGracePeriod,
+				SigningKeyPath:              signingKeyPath,
+				DHTReplication:              dhtReplication,
+				DHTReprovideInterval:        dhtReprovideInterval,
+				InsecureSkipTLSVerify:       insecureSkipTLSVerify,
+				BiscuitTimeout:              10 * time.Second,
+				BiscuitTTL:                  biscuitTTL,
+				OIDCSessionTTL:              oidcSessionTTL,
+				WorkloadSessionTTL:          workloadSessionTTL,
+				NodeRetention:               nodeRetention,
+				EphemeralNodeRetention:      ephemeralNodeRetention,
+				AdminToken:                  adminToken,
+				AutoApproveEnrollment:       autoApproveEnrollment,
+				STSIssuerURL:                stsIssuerURL,
 			}
 
 			srv, err := controlplane.NewServer(opts, store)
@@ -161,19 +169,23 @@ func main() {
 			}
 			defer func() {
 				if err := srv.Close(); err != nil {
-					logger.Errorf("Failed to stop control plane: %v", err)
+					logger.Errorw("Failed to stop control plane", "error", err)
 				}
 			}()
 
 			// Bans, key rotations and policy updates reach the mesh as they
 			// happen; every consumer also pulls, so this is speed, not truth.
-			mesh, err := controlplane.NewMeshPublisher(cmd.Context(), store, meshReconnectInterval)
+			wsTLSConfig, err := tlsconfig.ClientTLSConfig(caCertPath)
+			if err != nil {
+				logger.Fatalf("Invalid --ca-cert: %v", err)
+			}
+			mesh, err := controlplane.NewMeshPublisher(cmd.Context(), store, meshReconnectInterval, controlplane.WithMeshPublisherTLSClientConfig(wsTLSConfig))
 			if err != nil {
 				logger.Fatalf("Failed to start mesh event publisher: %v", err)
 			}
 			defer func() {
 				if err := mesh.Close(); err != nil {
-					logger.Errorf("Failed to stop mesh event publisher: %v", err)
+					logger.Errorw("Failed to stop mesh event publisher", "error", err)
 				}
 			}()
 			srv.SetMeshAdapter(mesh)
@@ -187,15 +199,18 @@ func main() {
 					logger.Fatalf("Failed to serve profiles on %s: %v", pprofAddr, err)
 				}
 				defer func() { _ = pprofSrv.Close() }()
-				logger.Infof("Profiles at http://%s/debug/pprof/", pprofSrv.Addr)
+				logger.Infow("Serving profiles", "url", "http://"+pprofSrv.Addr+"/debug/pprof/")
 			}
 
-			logger.Infof("Agent Mesh Control Plane Online on %s", bindAddress)
+			logger.Infow("Agent Mesh Control Plane Online", "address", bindAddress)
 			<-cmd.Context().Done()
 		},
 	}
 
 	rootCmd.Flags().StringVar(&bindAddress, "bind-address", "0.0.0.0:8080", "Address to listen on for web API services")
+	rootCmd.Flags().StringVar(&tlsCertPath, "tls-cert", "", "Path to PEM TLS certificate file (leaf + optional intermediates) to serve HTTPS on --bind-address (reloaded every 30s)")
+	rootCmd.Flags().StringVar(&tlsKeyPath, "tls-key", "", "Path to PEM TLS private key file matching --tls-cert")
+	rootCmd.Flags().StringVar(&caCertPath, "ca-cert", "", "Path to PEM CA certificate bundle used by the mesh event publisher when dialing WSS routers signed by a private CA")
 	rootCmd.Flags().StringVar(&pprofAddr, "pprof-addr", "", "Serve Go runtime profiles under /debug/pprof/ on this address (e.g. 127.0.0.1:6060); unauthenticated and a heap profile is a memory dump, so bind it to loopback and reach it through a port-forward; off by default")
 	rootCmd.PersistentFlags().StringVar(&dbDriver, "db-driver", "sqlite", "Database driver (sqlite or postgres)")
 	rootCmd.PersistentFlags().StringVar(&dbDSN, "db-dsn", "control-plane.db", "Database DSN/Connection URL (avoid for postgres: embeds a password; prefer --db-dsn-path or AGENTMESH_DB_DSN)")
@@ -203,6 +218,7 @@ func main() {
 	issuerFlags.Register(rootCmd.Flags(), "")
 	rootCmd.Flags().StringVar(&oidcClientID, "oidc-client-id", "", "OAuth client ID advertised to joining nodes via /info (defaults to the first allowed audience)")
 	rootCmd.Flags().StringVar(&allowedAudiencesFlag, "allowed-audiences", api.DefaultAudience, "Comma-separated list of allowed OIDC audiences")
+	rootCmd.Flags().StringSliceVar(&oauthAllowedRedirectOrigins, "oauth-allowed-redirect-origins", nil, "Comma-separated list of allowed non-loopback https:// origins for OAuth 2.1 redirect_uri")
 	rootCmd.Flags().DurationVar(&keyRotationInterval, "key-rotation-interval", 24*time.Hour, "Key rotation interval (e.g. 24h). 0 means the default, 24h. --signing-key-path turns rotation off.")
 	rootCmd.Flags().DurationVar(&keyGracePeriod, "key-grace-period", 1*time.Hour, "Key grace period for rotated keys.")
 	rootCmd.Flags().StringVar(&signingKeyPath, "signing-key-path", "", "PEM file with the control plane's private signing keys (PKCS#8 or SEC 1): Ed25519 for Biscuits, P-256 for the ES256 JWTs; the first key of each kind signs, later ones only verify. Turns automatic key rotation off: rotate by publishing a new first key and keeping the previous one until every credential it signed has expired")
@@ -255,7 +271,7 @@ func main() {
 			if err := setBan(cmd.Context(), peerIDFlag, true); err != nil {
 				logger.Fatalf("Failed to ban node: %v", err)
 			}
-			logger.Infof("Successfully banned node %s", peerIDFlag)
+			logger.Infow("Successfully banned node", "peer_id", peerIDFlag)
 		},
 	}
 	banCmd.Flags().StringVar(&peerIDFlag, "peer", "", "Node Peer ID to ban")
@@ -268,7 +284,7 @@ func main() {
 			if err := setBan(cmd.Context(), peerIDFlag, false); err != nil {
 				logger.Fatalf("Failed to unban node: %v", err)
 			}
-			logger.Infof("Successfully unbanned node %s", peerIDFlag)
+			logger.Infow("Successfully unbanned node", "peer_id", peerIDFlag)
 		},
 	}
 	unbanCmd.Flags().StringVar(&peerIDFlag, "peer", "", "Node Peer ID to unban")

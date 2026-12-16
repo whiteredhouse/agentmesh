@@ -14,7 +14,7 @@ on:
 # job name). Keeps only the latest queued run per environment; never cancels
 # one already in progress.
 concurrency:
-  group: deploy-${{ github.ref_type == 'tag' && 'hub' || 'bananas' }}
+  group: deploy-${{ (github.ref_type == 'tag' && !contains(github.ref_name, '-')) && 'hub' || (github.ref_type == 'tag' && 'prerelease' || 'bananas') }}
   cancel-in-progress: false
 
 permissions:
@@ -61,7 +61,7 @@ jobs:
           type=ref,event=tag
           type=raw,value=${{ github.sha }}
           type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
     - name: Build and push Control Plane image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -84,7 +84,7 @@ jobs:
           type=ref,event=tag
           type=raw,value=${{ github.sha }}
           type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
     - name: Build and push Router image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -107,7 +107,7 @@ jobs:
           type=ref,event=tag
           type=raw,value=${{ github.sha }}
           type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
     - name: Build and push Node image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -130,7 +130,7 @@ jobs:
           type=ref,event=tag
           type=raw,value=${{ github.sha }}
           type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
     - name: Build and push agentmesh-console image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -153,7 +153,7 @@ jobs:
           type=ref,event=tag
           type=raw,value=${{ github.sha }}
           type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
     - name: Build and push agentmesh-webapp image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -176,7 +176,7 @@ jobs:
           type=ref,event=tag
           type=raw,value=${{ github.sha }}
           type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
     - name: Build and push agentmesh-one image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -203,7 +203,7 @@ jobs:
           type=ref,event=tag
           type=raw,value=${{ github.sha }}
           type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
     - name: Build and push agentmesh-sdk-js image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -225,7 +225,7 @@ jobs:
           type=ref,event=tag
           type=raw,value=${{ github.sha }}
           type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
     - name: Build and push agentmesh-sdk-python image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -239,6 +239,7 @@ jobs:
 
   deploy:
     name: Deploy to GKE
+    if: ${{ github.ref_type != 'tag' || !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     needs: publish
     # Dynamically select the GitHub Environment based on the trigger
@@ -516,9 +517,10 @@ jobs:
           kubectl delete job dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE} --ignore-not-found || true
           kubectl create job --from=cronjob/dns-sync-cronjob dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE}
           echo "Waiting for DNS sync job to complete..."
-          kubectl wait --for=condition=complete job/dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE} --timeout=180s || {
+          kubectl wait --for=condition=complete job/dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE} --timeout=300s || {
             echo "DNS sync job failed or timed out!"
-            kubectl describe job/dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE}
+            kubectl describe job/dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE} || true
+            kubectl describe pods -n ${NAMESPACE} -l job-name=dns-sync-rollout-${ENV_NAME} || true
             kubectl logs -n ${NAMESPACE} -l job-name=dns-sync-rollout-${ENV_NAME} --tail=-1 || true
             exit 1
           }
@@ -729,7 +731,10 @@ jobs:
             exit 1
           }
 
-      - name: Deploy Everything Canary
+      # The everything canary's MCP server and the echo canary's A2A agent:
+      # the services agentmesh-node publishes that the SDK canaries and the
+      # probes call.
+      - name: Deploy Everything and A2A Echo Canaries
         env:
           VAR_ENV_NAME: ${{ vars.ENV_NAME }}
           VAR_IMAGE_TAG: ${{ env.IMAGE_TAG }}
@@ -773,6 +778,17 @@ jobs:
             exit 1
           }
 
+          envsubst '${ENV_NAME} ${NAMESPACE} ${IMAGE_TAG}' < .github/k8s/agentmesh-node-a2a-echo-template.yaml | kubectl apply -f -
+          kubectl rollout status deployment/a2a-echo-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=120s || {
+            echo "A2A Echo Canary Deployment failed!"
+            print_rollout_diagnostics "${CANARY_NAMESPACE}" "a2a-echo-canary-${ENV_NAME}" "app=a2a-echo-canary-${ENV_NAME}"
+
+            echo "Rolling back A2A Echo Canary deployment..."
+            kubectl rollout undo deployment/a2a-echo-canary-${ENV_NAME} -n ${CANARY_NAMESPACE}
+            kubectl rollout status deployment/a2a-echo-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
+            exit 1
+          }
+
       # A resident fleet of plain members that join and stay. Its readiness
       # is each node's /readyz, so this rollout only completes once every
       # member holds a router, and every later deploy restarts the routers
@@ -799,10 +815,9 @@ jobs:
             exit 1
           }
 
-      # Two long-lived pairs with no agentmesh-node: an agent written with one SDK
-      # and the official A2A SDK, and a caller written with the other that
-      # sends it a message with the A2A SDK's client every few minutes, by
-      # peer ID. The caller's readiness is the last call's outcome.
+      # A long-lived caller per SDK with no agentmesh-node: every few minutes
+      # it finds the echo canary's A2A agent by name and sends it a message
+      # with the A2A SDK's client. Its readiness is the last call's outcome.
       - name: Deploy SDK Canaries
         env:
           VAR_ENV_NAME: ${{ vars.ENV_NAME }}
@@ -813,23 +828,24 @@ jobs:
           export NAMESPACE="sam-${ENV_NAME}"
           export IMAGE_TAG="${VAR_IMAGE_TAG}"
 
-          # The SDK canaries that published services, replaced by these.
-          kubectl delete deployment js-canary-${ENV_NAME} python-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --ignore-not-found
+          # The SDK canaries that ran an SDK agent, replaced by these.
+          kubectl delete deployment js-canary-${ENV_NAME} python-canary-${ENV_NAME} js-agent-canary-${ENV_NAME} python-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --ignore-not-found
           envsubst '${ENV_NAME} ${NAMESPACE} ${IMAGE_TAG}' < .github/k8s/agentmesh-sdk-canary-template.yaml | kubectl apply -f -
           for lang in js python; do
-            kubectl rollout status deployment/${lang}-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=180s || {
-              echo "${lang} agent canary deployment failed: the other SDK's caller could not reach the agent."
-              kubectl describe deployment/${lang}-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
-              kubectl get pods -n ${CANARY_NAMESPACE} -l app=${lang}-agent-canary-${ENV_NAME} -o wide || true
-              kubectl describe pods -n ${CANARY_NAMESPACE} -l app=${lang}-agent-canary-${ENV_NAME} || true
-              for c in agent caller; do
-                echo "==== ${c} log ===="
-                kubectl logs -n ${CANARY_NAMESPACE} -l app=${lang}-agent-canary-${ENV_NAME} -c ${c} --tail=-1 || true
-              done
+            kubectl rollout status deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=180s || {
+              echo "${lang} A2A canary deployment failed: the ${lang} caller could not reach the echo agent."
+              kubectl describe deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
+              kubectl get pods -n ${CANARY_NAMESPACE} -l app=${lang}-a2a-canary-${ENV_NAME} -o wide || true
+              kubectl describe pods -n ${CANARY_NAMESPACE} -l app=${lang}-a2a-canary-${ENV_NAME} || true
+              echo "==== caller log ===="
+              kubectl logs -n ${CANARY_NAMESPACE} -l app=${lang}-a2a-canary-${ENV_NAME} -c caller --tail=-1 || true
 
-              echo "Rolling back ${lang} agent canary deployment..."
-              kubectl rollout undo deployment/${lang}-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE}
-              kubectl rollout status deployment/${lang}-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
+              echo "Rolling back ${lang} A2A canary deployment..."
+              if kubectl rollout undo deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE}; then
+                kubectl rollout status deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=120s || true
+              else
+                echo "No previous revision to roll back to for ${lang}-a2a-canary-${ENV_NAME}."
+              fi
               exit 1
             }
           done
@@ -888,8 +904,8 @@ jobs:
           }
 
       # A fresh node enrolls, reaches a router, calls the everything
-      # canary's MCP server through the mesh and reaches an agent written
-      # with each SDK by peer ID: what a new user does. The CronJob keeps
+      # canary's MCP server through the mesh and fetches the echo canary's
+      # A2A agent card: what a new user does. The CronJob keeps
       # doing it every 15 minutes; running it once here, after every canary
       # is up, makes the rollout prove it before the deploy is called good.
       - name: Deploy and run the cold-path probe
@@ -925,23 +941,21 @@ jobs:
           case "${status:-}" in
             *Complete=True*) echo "Cold-path probe passed." ;;
             *)
-              echo "Cold-path probe did not pass: a fresh node could not enroll, reach a router, call a mesh service, or reach an SDK agent."
-              for c in agentmesh-node js-agent python-agent; do
-                echo "==== ${c} sidecar log ===="
-                kubectl logs "job/${JOB}" -n "${CANARY_NAMESPACE}" -c "${c}" --tail=200 || true
-              done
+              echo "Cold-path probe did not pass: a fresh node could not enroll, reach a router, call a mesh service, or reach the A2A agent."
+              echo "==== agentmesh-node sidecar log ===="
+              kubectl logs "job/${JOB}" -n "${CANARY_NAMESPACE}" -c agentmesh-node --tail=200 || true
               kubectl describe job "${JOB}" -n "${CANARY_NAMESPACE}" || true
               exit 1
               ;;
           esac
 
-      # The same cold path through each SDK: an agent written with the A2A
-      # SDK and a caller enroll with the JavaScript and the Python SDK; each
-      # caller reaches the everything canary's MCP server (a agentmesh-node) by
-      # name and the other SDK's agent by peer ID, its card with the mesh
-      # SDK's client and a message with the A2A SDK's. With the node probe
-      # above, every pair of implementations is crossed in both directions
-      # on every rollout and every 15 minutes after.
+      # The same cold path through each SDK: a caller enrolls with the
+      # JavaScript and the Python SDK and reaches two services an
+      # agentmesh-node serves by name, the everything canary's MCP server and
+      # the echo canary's A2A agent, its card with the mesh SDK's client and
+      # a message with the A2A SDK's. With the node probe above, each
+      # implementation is checked as a caller against agentmesh-node on
+      # every rollout and every 15 minutes after.
       - name: Deploy and run the SDK cold-path probe
         env:
           VAR_ENV_NAME: ${{ vars.ENV_NAME }}
@@ -975,11 +989,7 @@ jobs:
           case "${status:-}" in
             *Complete=True*) echo "SDK cold-path probe passed." ;;
             *)
-              echo "SDK cold-path probe did not pass: an SDK could not enroll, reach a router, call a service a node serves, or reach the other SDK's agent."
-              for lang in js python; do
-                echo "==== ${lang} agent sidecar log ===="
-                kubectl logs "job/${JOB}" -n "${CANARY_NAMESPACE}" -c "${lang}-agent" --tail=200 || true
-              done
+              echo "SDK cold-path probe did not pass: an SDK could not enroll, reach a router, or call a service a node serves."
               kubectl describe job "${JOB}" -n "${CANARY_NAMESPACE}" || true
               exit 1
               ;;

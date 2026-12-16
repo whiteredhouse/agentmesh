@@ -20,7 +20,9 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -45,6 +47,8 @@ func main() {
 	var (
 		bindAddress          string
 		port                 int
+		tlsCertPath          string
+		tlsKeyPath           string
 		externalURL          string
 		p2pListen            []string
 		dataDir              string
@@ -114,6 +118,9 @@ func main() {
 			// port settled now rather than at bind time.
 			var tun tunnel.Tunnel
 			if tunnelProvider != "" {
+				if tlsCertPath != "" || tlsKeyPath != "" {
+					logger.Fatal("--tunnel cannot be combined with --tls-cert / --tls-key (tunnels terminate public TLS and dial the local listener over HTTP)")
+				}
 				if tunnelToken == "" && externalURL != "" {
 					logger.Fatal("--tunnel and --external-url are mutually exclusive unless --tunnel-token-path / AGENTMESH_TUNNEL_TOKEN is set")
 				}
@@ -146,6 +153,8 @@ func main() {
 			routerTunables.DisallowLoopback = !routerAllowLoopback
 			srv, err := standalone.New(standalone.Options{
 				BindAddress:      net.JoinHostPort(bindAddress, strconv.Itoa(port)),
+				TLSCertPath:      tlsCertPath,
+				TLSKeyPath:       tlsKeyPath,
 				ExternalURL:      externalURL,
 				P2PListen:        p2pListen,
 				DataDir:          dataDir,
@@ -176,14 +185,14 @@ func main() {
 			}
 			defer func() {
 				if err := srv.Close(); err != nil {
-					logger.Errorf("Shutdown: %v", err)
+					logger.Errorw("Shutdown failed", "error", err)
 				}
 			}()
 
 			printBanner(srv, tun, bannerSecrets{adminSupplied: adminToken != "", joinSupplied: joinToken != ""})
 			if enrollQR {
 				if err := printBootEnrollQR(cmd.Context(), srv, enrollQRMaxUsages); err != nil {
-					logger.Errorf("Device enrollment QR: %v", err)
+					logger.Errorw("Failed to print device enrollment QR", "error", err)
 				}
 			}
 			if tun != nil {
@@ -196,7 +205,7 @@ func main() {
 						return
 					}
 					if err := tun.Err(); err != nil {
-						logger.Errorf("Tunnel %s closed: %v; remote devices can no longer reach %s", tunnelProvider, err, tun.URL())
+						logger.Errorw("Tunnel closed; remote devices can no longer reach the mesh", "provider", tunnelProvider, "url", tun.URL(), "error", err)
 					}
 				}()
 			}
@@ -206,6 +215,8 @@ func main() {
 
 	rootCmd.Flags().StringVar(&bindAddress, "bind-address", "0.0.0.0", "Host/IP to bind the single HTTP/WebSocket listener")
 	rootCmd.Flags().IntVar(&port, "port", 0, "TCP port of the single listener; 0 picks a free port, published in the startup banner")
+	rootCmd.Flags().StringVar(&tlsCertPath, "tls-cert", "", "Path to PEM TLS certificate file (leaf + optional intermediates) to serve HTTPS and WSS on the single listener (reloaded every 30s)")
+	rootCmd.Flags().StringVar(&tlsKeyPath, "tls-key", "", "Path to PEM TLS private key file matching --tls-cert")
 	rootCmd.Flags().StringVar(&externalURL, "external-url", "", "Public URL reachable by nodes (or env AGENTMESH_EXTERNAL_URL)")
 	rootCmd.Flags().StringSliceVar(&p2pListen, "p2p-listen", nil, "Optional extra native libp2p listen multiaddrs")
 	rootCmd.Flags().StringVar(&dataDir, "data-dir", ".", "Directory for the database, router key and generated tokens")
@@ -219,6 +230,7 @@ func main() {
 	issuerFlags.Register(rootCmd.Flags(), "Optional ")
 	rootCmd.Flags().StringVar(&oidcClientID, "oidc-client-id", "", "OAuth client id advertised via /info (defaults to the first allowed audience)")
 	rootCmd.Flags().StringVar(&allowedAudiencesFlag, "allowed-audiences", api.DefaultAudience, "Comma-separated list of allowed OIDC audiences")
+	rootCmd.Flags().StringSliceVar(&cpTunables.OAuthAllowedRedirectOrigins, "oauth-allowed-redirect-origins", nil, "Comma-separated list of allowed non-loopback https:// origins for OAuth 2.1 redirect_uri")
 	rootCmd.Flags().StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
 	rootCmd.Flags().StringVar(&logFormat, "log-format", "text", "Log format (text, json)")
 	rootCmd.Flags().StringVar(&tunnelProvider, "tunnel", "", "Publish the listener on a public URL through a tunnel provider ("+strings.Join(tunnel.Names(), ", ")+"); sets the external URL")
@@ -307,13 +319,37 @@ func printBanner(srv *standalone.Server, tun tunnel.Tunnel, secrets bannerSecret
 	fmt.Println("══════════════════════════════════════════════════════════════════")
 }
 
+// isExternallyReachableHTTPS reports whether rawURL is a non-loopback https://
+// URL that a remote phone can actually dial and trust.
+func isExternallyReachableHTTPS(rawURL string) bool {
+	if err := api.ValidateControlPlaneTransport(rawURL, false); err != nil {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return false
+	}
+	return true
+}
+
 // printBootEnrollQR mints the per-boot device token and draws it under the
 // banner; `agentmesh-one token qr` produces further ones on demand. Without a
-// public https URL there is nothing a device could trust, so no token is
-// spent and a hint is printed instead.
+// public https URL there is nothing a remote phone could dial and trust, so no
+// token is spent and a hint is printed instead.
 func printBootEnrollQR(ctx context.Context, srv *standalone.Server, maxUsages int) error {
-	if err := api.ValidateControlPlaneTransport(srv.PublicURL(), false); err != nil {
-		fmt.Printf("\nDevice enrollment QR skipped: devices only trust an https control plane.\n"+
+	return printBootEnrollQRTo(ctx, os.Stdout, srv, maxUsages)
+}
+
+func printBootEnrollQRTo(ctx context.Context, w io.Writer, srv *standalone.Server, maxUsages int) error {
+	if !isExternallyReachableHTTPS(srv.PublicURL()) {
+		_, _ = fmt.Fprintf(w, "\nDevice enrollment QR skipped: devices only trust an externally reachable https control plane.\n"+
 			"Run with --tunnel %s or --external-url https://... to enroll phones.\n", strings.Join(tunnel.Names(), "|"))
 		return nil
 	}
@@ -321,8 +357,8 @@ func printBootEnrollQR(ctx context.Context, srv *standalone.Server, maxUsages in
 	if err != nil {
 		return err
 	}
-	fmt.Println()
-	return printEnrollQR(os.Stdout, srv.PublicURL(), tok, standalone.DeviceTokenTTL, maxUsages)
+	_, _ = fmt.Fprintln(w)
+	return printEnrollQR(w, srv.PublicURL(), tok, standalone.DeviceTokenTTL, maxUsages)
 }
 
 // tunnelOptions collects what openTunnel needs from the flags.
@@ -356,7 +392,7 @@ func openTunnel(ctx context.Context, o tunnelOptions) (tunnel.Tunnel, error) {
 		host = "127.0.0.1"
 	}
 	target := "http://" + net.JoinHostPort(host, strconv.Itoa(o.port))
-	logger.Infof("Opening %s tunnel to %s", p.Name(), target)
+	logger.Infow("Opening tunnel", "provider", p.Name(), "target", target)
 	return p.Open(ctx, target)
 }
 

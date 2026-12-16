@@ -137,14 +137,14 @@ func (r *Router) handleDirectory(s network.Stream) {
 	reader := msgio.NewVarintReaderSize(s, directoryMaxMessage)
 	frame, err := reader.ReadMsg()
 	if err != nil {
-		logger.Debugf("[Directory] Request from %s not read: %v", remote, err)
+		logger.Debugw("[Directory] Request not read", "peer_id", remote.String(), "error", err)
 		_ = s.Reset()
 		return
 	}
 	err = proto.Unmarshal(frame, &req)
 	reader.ReleaseMsg(frame)
 	if err != nil {
-		logger.Warnf("[Directory] Request from %s not decoded: %v", remote, err)
+		logger.Warnw("[Directory] Request not decoded", "peer_id", remote.String(), "error", err)
 		directoryRequestsTotal.WithLabelValues("unknown", directoryResultInvalid).Inc()
 		_ = s.Reset()
 		return
@@ -153,12 +153,12 @@ func (r *Router) handleDirectory(s network.Stream) {
 	op, resp := r.serveDirectory(ctx, remote, &req)
 	data, err := proto.Marshal(resp)
 	if err != nil {
-		logger.Errorf("[Directory] Response to %s not encoded: %v", remote, err)
+		logger.Errorw("[Directory] Response not encoded", "peer_id", remote.String(), "error", err)
 		_ = s.Reset()
 		return
 	}
 	if err := msgio.NewVarintWriter(s).WriteMsg(data); err != nil {
-		logger.Debugf("[Directory] Response to %s (%s) not written: %v", remote, op, err)
+		logger.Debugw("[Directory] Response not written", "peer_id", remote.String(), "operation", op, "error", err)
 		_ = s.Reset()
 	}
 }
@@ -220,13 +220,13 @@ func (r *Router) directoryRefused(op string, remote peer.ID, err error) *api.Dir
 	var denied *directoryDeniedError
 	if errors.As(err, &invalid) {
 		directoryRequestsTotal.WithLabelValues(op, directoryResultInvalid).Inc()
-		logger.Warnf("[Directory] Refusing %s from %s: %v", op, remote, err)
+		logger.Warnw("[Directory] Refusing request", "operation", op, "peer_id", remote.String(), "error", err)
 	} else if errors.As(err, &denied) {
 		directoryRequestsTotal.WithLabelValues(op, directoryResultDenied).Inc()
 		logger.Warnw("[Directory] Record denied", "op", op, "peer_id", remote.String(), "service", denied.service, "reason", denied.err.Error())
 	} else {
 		directoryRequestsTotal.WithLabelValues(op, directoryResultError).Inc()
-		logger.Warnf("[Directory] %s from %s failed: %v", op, remote, err)
+		logger.Warnw("[Directory] Request failed", "operation", op, "peer_id", remote.String(), "error", err)
 	}
 	return &api.DirectoryResponse{Error: err.Error()}
 }
@@ -310,6 +310,25 @@ func (r *Router) requireIngress(provider peer.ID, svcType api.ServiceType, svcNa
 	return nil
 }
 
+// requireIngressDocuments checks that the admitted member's credential grants
+// publishing signed read-only ingress documents in the mesh directory.
+func (r *Router) requireIngressDocuments(provider peer.ID) error {
+	v, ok := r.credentials.Load(provider)
+	if !ok {
+		return &directoryDeniedError{service: "ingress-documents", err: errors.New("no credential held for the member")}
+	}
+	cred := v.(memberCredential)
+	// Request-local Biscuit, as for RequirePublish above.
+	b, _, err := identity.UnmarshalInbound(cred.serialized)
+	if err != nil {
+		return &directoryDeniedError{service: "ingress-documents", err: err}
+	}
+	if err := identity.RequireIngressDocuments(b, cred.key, r.meshPolicyRules(), r.config.BiscuitTimeout); err != nil {
+		return &directoryDeniedError{service: "ingress-documents", err: err}
+	}
+	return nil
+}
+
 // recordProvider is whose record a provide or withdraw is about: the
 // sender's own, or the member a peer router names, which only a router may.
 func (r *Router) recordProvider(remote peer.ID, named string) (provider peer.ID, placed bool, err error) {
@@ -338,18 +357,23 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 	if err != nil {
 		return nil, err
 	}
+	if _, banned := r.bannedPeers.Load(provider); banned {
+		return nil, &directoryDeniedError{service: "directory", err: errors.New("provider is banned")}
+	}
 	addrs, err := recordAddrs(provider, q.GetAddrs())
 	if err != nil {
 		return nil, invalidDirectoryRequest("%w", err)
 	}
+	// Always validate that the key matches the provider/service pair — for both
+	// direct and placed records — so a compromised peer router cannot place a
+	// record under another peer's PeerKey and eclipse it.
+	svcType, svcName, err := api.ServiceOfRecord(provider, q.GetKey(), q.GetService())
+	if err != nil {
+		return nil, invalidDirectoryRequest("%w", err)
+	}
 	if !placed {
-		// The member's own router checks what the record is about and that
-		// the member may serve it; a placed copy was checked by the router
-		// that holds the member.
-		svcType, svcName, err := api.ServiceOfRecord(provider, q.GetKey(), q.GetService())
-		if err != nil {
-			return nil, invalidDirectoryRequest("%w", err)
-		}
+		// The member's own router checks that the member may serve the service;
+		// a placed copy was checked by the router that holds the member.
 		if err := r.requirePublish(provider, svcType, svcName); err != nil {
 			return nil, err
 		}
@@ -369,8 +393,7 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 			}
 		}
 	} else if q.GetIngress() != nil {
-		svcType, svcName, err := api.ServiceOfRecord(provider, q.GetKey(), q.GetService())
-		if err != nil || svcName == "" {
+		if svcName == "" {
 			return nil, invalidDirectoryRequest("placed ingress record must name a valid service")
 		}
 		nameKey, err := api.ServiceKey(svcType, svcName)
@@ -381,13 +404,53 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 			return nil, invalidDirectoryRequest("%w", err)
 		}
 	}
+	now := time.Now()
+	var docSignTime, docExpireTime time.Time
+	if q.GetDocuments() != nil {
+		if q.GetService() != "" || !bytes.Equal(q.GetKey(), api.PeerKey(provider)) {
+			return nil, invalidDirectoryRequest("ingress documents may only be published under the provider's own peer key")
+		}
+		if q.GetIngress() != nil {
+			return nil, invalidDirectoryRequest("ingress documents cannot be combined with service ingress metadata")
+		}
+		bundle, err := api.VerifySignedIngressDocuments(provider, q.GetDocuments(), now)
+		if err != nil {
+			return nil, invalidDirectoryRequest("invalid signed ingress documents: %w", err)
+		}
+		docSignTime = bundle.GetSignTime().AsTime()
+		docExpireTime = bundle.GetExpireTime().AsTime()
+		if !placed {
+			if err := r.requireIngressDocuments(provider); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if r.records == nil {
 		return nil, errDirectoryNotUp
 	}
-	r.records.putWithIngress(q.GetKey(), provider, addrs, q.GetIngress(), time.Now())
+	if err := r.records.putRecord(q.GetKey(), provider, addrs, q.GetIngress(), q.GetDocuments(), docSignTime, docExpireTime, now); err != nil {
+		if errors.Is(err, errDocRollback) {
+			return nil, invalidDirectoryRequest("stale ingress document sign_time for %s", provider)
+		}
+		if errors.Is(err, errProviderRecordLimit) {
+			return nil, &directoryDeniedError{service: q.GetService(), err: err}
+		}
+		return nil, fmt.Errorf("store directory record for %s: %w", provider, err)
+	}
+	if q.GetDocuments() != nil {
+		r.clearDocMissCache(provider)
+	}
+	if q.GetIngress() != nil {
+		r.clearServiceMissCache(provider, q.GetKey())
+	}
 	if !placed {
 		r.placeRecord(ctx, provider, &api.DirectoryRequest{Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
-			Key: q.GetKey(), Addrs: q.GetAddrs(), Provider: provider.String(), Service: q.GetService(), Ingress: cloneServiceIngress(q.GetIngress()),
+			Key:       q.GetKey(),
+			Addrs:     q.GetAddrs(),
+			Provider:  provider.String(),
+			Service:   q.GetService(),
+			Ingress:   cloneServiceIngress(q.GetIngress()),
+			Documents: api.CloneSignedIngressDocuments(q.GetDocuments()),
 		}}})
 	}
 	return &api.DirectoryResponse{}, nil
@@ -409,7 +472,7 @@ func (r *Router) directoryWithdraw(ctx context.Context, remote peer.ID, q *api.D
 		return nil, errDirectoryNotUp
 	}
 	if !r.records.remove(q.GetKey(), provider) {
-		logger.Debugf("[Directory] %s withdrew a record this router did not hold", provider)
+		logger.Debugw("[Directory] Provider withdrew a record this router did not hold", "provider_peer_id", provider.String())
 	}
 	if !placed {
 		r.placeRecord(ctx, provider, &api.DirectoryRequest{Request: &api.DirectoryRequest_Withdraw{Withdraw: &api.DirectoryWithdraw{
@@ -474,7 +537,7 @@ func (r *Router) placeRecord(ctx context.Context, provider peer.ID, req *api.Dir
 	r.ensureFederated(ctx)
 	data, err := proto.Marshal(req)
 	if err != nil {
-		logger.Errorf("[Directory] Placement for %s not encoded: %v", provider, err)
+		logger.Errorw("[Directory] Placement not encoded", "provider_peer_id", provider.String(), "error", err)
 		return
 	}
 	var wg sync.WaitGroup
@@ -484,7 +547,7 @@ func (r *Router) placeRecord(ctx context.Context, provider peer.ID, req *api.Dir
 			defer wg.Done()
 			if _, err := r.sendDirectory(ctx, target, data); err != nil {
 				directoryPlacementsTotal.WithLabelValues(directoryResultError).Inc()
-				logger.Warnf("[Directory] Record of %s not placed on router %s: %v", provider, target, err)
+				logger.Warnw("[Directory] Record not placed on router", "provider_peer_id", provider.String(), "router_peer_id", target.String(), "error", err)
 				return
 			}
 			directoryPlacementsTotal.WithLabelValues(directoryResultOK).Inc()
@@ -551,6 +614,10 @@ func (r *Router) directoryFindProviders(ctx context.Context, remote peer.ID, q *
 // nothing re-reads the control plane's router list once and asks again:
 // a router that joined since the last pass may hold the record.
 func (r *Router) lookupProviders(ctx context.Context, remote peer.ID, key []byte, limit int) ([]*api.PeerRecord, error) {
+	return r.lookupProvidersWithOpts(ctx, remote, key, limit, true)
+}
+
+func (r *Router) lookupProvidersWithOpts(ctx context.Context, remote peer.ID, key []byte, limit int, allowRefederate bool) ([]*api.PeerRecord, error) {
 	if r.records == nil {
 		return nil, errDirectoryNotUp
 	}
@@ -559,7 +626,7 @@ func (r *Router) lookupProviders(ctx context.Context, remote peer.ID, key []byte
 	}
 	r.ensureFederated(ctx)
 	found := r.findProviders(ctx, key, limit)
-	if len(found) == 0 && r.refederateIfStale() {
+	if len(found) == 0 && allowRefederate && r.refederateIfStale() {
 		found = r.findProviders(ctx, key, limit)
 	}
 	if err := ctx.Err(); err != nil && len(found) == 0 {
@@ -574,7 +641,7 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 	req := &api.DirectoryRequest{Request: &api.DirectoryRequest_FindProviders{FindProviders: &api.DirectoryFindProviders{Key: key, Limit: uint32(limit)}}}
 	data, err := proto.Marshal(req)
 	if err != nil {
-		logger.Errorf("[Directory] Lookup not encoded: %v", err)
+		logger.Errorw("[Directory] Lookup not encoded", "error", err)
 		return r.records.providerEntries(key, time.Now())
 	}
 	targets := r.closestRouters(key)
@@ -589,7 +656,7 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 			resp, err := r.sendDirectory(askCtx, target, data)
 			if err != nil {
 				directoryLookupsTotal.WithLabelValues(directoryResultError).Inc()
-				logger.Warnf("[Directory] Router %s did not answer a lookup: %v", target, err)
+				logger.Warnw("[Directory] Router did not answer a lookup", "router_peer_id", target.String(), "error", err)
 				return
 			}
 			directoryLookupsTotal.WithLabelValues(directoryResultOK).Inc()
@@ -597,7 +664,7 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 			for _, rec := range resp.GetProviders() {
 				entry, err := providerEntryOfRecord(rec)
 				if err != nil {
-					logger.Warnf("[Directory] Dropping invalid provider record %q from router %s: %v", rec.GetPeerId(), target, err)
+					logger.Warnw("[Directory] Dropping invalid provider record", "provider_peer_id", rec.GetPeerId(), "router_peer_id", target.String(), "error", err)
 					continue
 				}
 				entries = append(entries, entry)
@@ -608,13 +675,32 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 	wg.Wait()
 	close(answers)
 
-	merged := r.records.providerEntries(key, time.Now())
+	now := time.Now()
+	merged := r.records.providerEntries(key, now)
 	index := map[peer.ID]int{}
 	for i, entry := range merged {
 		index[entry.info.ID] = i
 	}
 	for entries := range answers {
 		for _, entry := range entries {
+			if _, banned := r.bannedPeers.Load(entry.info.ID); banned {
+				continue
+			}
+			if entry.documents != nil {
+				if !r.records.docsCurrent(entry.info.ID, entry.documents, entry.docSignTime, now) {
+					logger.Debugf("[Directory] Dropping stale remote ingress documents for %s during lookup merge", entry.info.ID)
+					entry.documents = nil
+					entry.docSignTime = time.Time{}
+					entry.docExpireTime = time.Time{}
+				} else if _, hasCred := r.credentials.Load(entry.info.ID); hasCred {
+					if err := r.requireIngressDocuments(entry.info.ID); err != nil {
+						logger.Debugf("[Directory] Dropping remote ingress documents for %s: current policy denies ingress documents (%v)", entry.info.ID, err)
+						entry.documents = nil
+						entry.docSignTime = time.Time{}
+						entry.docExpireTime = time.Time{}
+					}
+				}
+			}
 			i, seen := index[entry.info.ID]
 			if !seen {
 				index[entry.info.ID] = len(merged)
@@ -624,10 +710,15 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 			addrs, omitted := mergeAddrs(merged[i].info.Addrs, entry.info.Addrs)
 			merged[i].info.Addrs = addrs
 			if omitted > 0 {
-				logger.Warnf("[Directory] Provider %s has more than %d addresses on the routers asked: left out %d", entry.info.ID, api.DirectoryMaxAddrs, omitted)
+				logger.Warnw("[Directory] Provider has more addresses on the routers asked than a lookup returns; extra addresses left out", "provider_peer_id", entry.info.ID.String(), "max", api.DirectoryMaxAddrs, "omitted", omitted)
 			}
 			if merged[i].ingress == nil && entry.ingress != nil {
 				merged[i].ingress = entry.ingress
+			}
+			if entry.documents != nil && (merged[i].documents == nil || entry.docSignTime.After(merged[i].docSignTime)) {
+				merged[i].documents = entry.documents
+				merged[i].docSignTime = entry.docSignTime
+				merged[i].docExpireTime = entry.docExpireTime
 			}
 		}
 	}
@@ -662,6 +753,9 @@ func (r *Router) freshRecords(entries []providerEntry, limit int) []*api.PeerRec
 		if len(records) >= limit {
 			break
 		}
+		if _, banned := r.bannedPeers.Load(entry.info.ID); banned {
+			continue
+		}
 		if r.isPeerAuthenticated(entry.info.ID) && r.Host.Network().Connectedness(entry.info.ID) == network.Connected {
 			if addrs := r.Host.Peerstore().Addrs(entry.info.ID); len(addrs) > 0 {
 				entry.info.Addrs = addrs
@@ -669,6 +763,7 @@ func (r *Router) freshRecords(entries []providerEntry, limit int) []*api.PeerRec
 		}
 		rec := peerRecord(entry.info)
 		rec.Ingress = cloneServiceIngress(entry.ingress)
+		rec.Documents = api.CloneSignedIngressDocuments(entry.documents)
 		records = append(records, rec)
 	}
 	return frameRecords(records)
@@ -750,9 +845,24 @@ func providerEntryOfRecord(rec *api.PeerRecord) (providerEntry, error) {
 	if err := api.ValidatePeerRecordIngress(rec.GetIngress()); err != nil {
 		return providerEntry{}, err
 	}
+	var docs *api.SignedIngressDocuments
+	var docSignTime, docExpireTime time.Time
+	if rec.GetDocuments() != nil {
+		bundle, err := api.VerifySignedIngressDocuments(p, rec.GetDocuments(), time.Now())
+		if err != nil {
+			logger.Warnw("[Directory] Dropping invalid or expired ingress documents on peer record", "peer_id", p.String(), "error", err)
+		} else {
+			docs = api.CloneSignedIngressDocuments(rec.GetDocuments())
+			docSignTime = bundle.GetSignTime().AsTime()
+			docExpireTime = bundle.GetExpireTime().AsTime()
+		}
+	}
 	return providerEntry{
-		info:    peer.AddrInfo{ID: p, Addrs: addrs},
-		ingress: cloneServiceIngress(rec.GetIngress()),
+		info:          peer.AddrInfo{ID: p, Addrs: addrs},
+		ingress:       cloneServiceIngress(rec.GetIngress()),
+		documents:     docs,
+		docSignTime:   docSignTime,
+		docExpireTime: docExpireTime,
 	}, nil
 }
 
@@ -774,16 +884,38 @@ func (r *Router) directoryFindPeer(ctx context.Context, remote peer.ID, q *api.D
 	if err != nil {
 		return nil, invalidDirectoryRequest("peer_id: %w", err)
 	}
+	if _, banned := r.bannedPeers.Load(p); banned {
+		return &api.DirectoryResponse{}, nil
+	}
 	if r.isPeerAuthenticated(p) && r.Host.Network().Connectedness(p) == network.Connected {
 		if addrs := r.Host.Peerstore().Addrs(p); len(addrs) > 0 {
-			records := frameRecords([]*api.PeerRecord{peerRecord(peer.AddrInfo{ID: p, Addrs: addrs})})
+			rec := peerRecord(peer.AddrInfo{ID: p, Addrs: addrs})
+			if r.records != nil {
+				now := time.Now()
+				bestDocs, bestSignTime := r.records.peerDocumentsWithMeta(p, now)
+				// In multi-router meshes, the member may have announced or rotated
+				// documents on another router that is closer to PeerKey(p). Merge
+				// with K closest routers so we return the newest signed bundle.
+				if !r.isAuthenticatedPeerRouter(remote) && len(r.closestRouters(api.PeerKey(p))) > 0 {
+					for _, entry := range r.findProviders(ctx, api.PeerKey(p), directoryMaxLimit) {
+						if entry.info.ID == p && entry.documents != nil &&
+							r.records.docsCurrent(p, entry.documents, entry.docSignTime, now) &&
+							(bestDocs == nil || entry.docSignTime.After(bestSignTime)) {
+							bestDocs = api.CloneSignedIngressDocuments(entry.documents)
+							bestSignTime = entry.docSignTime
+						}
+					}
+				}
+				rec.Documents = bestDocs
+			}
+			records := frameRecords([]*api.PeerRecord{rec})
 			if len(records) == 0 {
 				return &api.DirectoryResponse{}, nil
 			}
 			return &api.DirectoryResponse{Peer: records[0]}, nil
 		}
 	}
-	records, err := r.lookupProviders(ctx, remote, api.PeerKey(p), 1)
+	records, err := r.lookupProviders(ctx, remote, api.PeerKey(p), directoryMaxLimit)
 	if err != nil {
 		return nil, err
 	}

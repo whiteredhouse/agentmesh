@@ -18,7 +18,7 @@ verifies nowhere else. Mirrors api/network.go; ts is unix milliseconds."""
 
 
 def _challenge(domain: str, peer_id: str, ts: int) -> bytes:
-    if not isinstance(ts, int) or ts <= 0:
+    if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
         raise ValueError(f"challenge timestamp must be a positive integer, got {ts!r}")
     return f"mesh:{domain}:{peer_id}:{ts}".encode()
 
@@ -56,9 +56,3 @@ def egress_challenge(peer_id: str, ts: int) -> bytes:
 def revocations_challenge(peer_id: str, ts: int) -> bytes:
     """Signed at GET /revocations."""
     return _challenge("revocations", peer_id, ts)
-
-
-def nodes_catalog_challenge(peer_id: str, ts: int) -> bytes:
-    """Signed at POST /nodes/catalog."""
-    return _challenge("nodes-catalog", peer_id, ts)
-

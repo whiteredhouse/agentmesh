@@ -3209,6 +3209,12 @@ func TestBootstrapTokenOwnerPropagatesToNode(t *testing.T) {
 	srv.config.AutoApproveEnrollment = true
 
 	ctx := context.Background()
+	if err := store.SaveMeshPolicy(ctx,
+		[]*api.PolicyRole{{Name: api.RoleNode, AllowedServices: []string{"*"}}},
+		[]*api.PolicyBinding{{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}},
+	); err != nil {
+		t.Fatalf("SaveMeshPolicy: %v", err)
+	}
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	const ownerSub = "owner-sub-id"
@@ -3535,7 +3541,7 @@ func TestAdminBootstrapTokenRoleRequiredAndNoStore(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	post := func(body string) *http.Response {
+	post := func(body string) (*http.Response, string) {
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/admin/bootstrap-tokens", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer test-admin-token")
 		req.Header.Set("Content-Type", "application/json")
@@ -3543,16 +3549,24 @@ func TestAdminBootstrapTokenRoleRequiredAndNoStore(t *testing.T) {
 		if err != nil {
 			t.Fatalf("POST: %v", err)
 		}
-		_ = resp.Body.Close()
-		return resp
+		defer func() { _ = resp.Body.Close() }()
+		respBody, _ := io.ReadAll(resp.Body)
+		return resp, string(respBody)
 	}
 
-	if resp := post(`{"max_usages":1}`); resp.StatusCode != http.StatusBadRequest {
+	if resp, _ := post(`{"max_usages":1}`); resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("missing role: status = %s, want 400", resp.Status)
 	}
-	resp := post(`{"role":"mesh:role:node","max_usages":1}`)
+	if resp, body := post(`{"role":"caller","max_usages":1}`); resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "bootstrap tokens only enroll component types") {
+		t.Errorf("custom access role: status = %s, body = %q, want 400 with explanation", resp.Status, body)
+	}
+	resp, _ := post(`{"role":"mesh:role:node","max_usages":1}`)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("with role: status = %s, want 201", resp.Status)
+		t.Fatalf("with node role: status = %s, want 201", resp.Status)
+	}
+	resp, _ = post(`{"role":"mesh:role:router","max_usages":1}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("with router role: status = %s, want 201", resp.Status)
 	}
 	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
 		t.Errorf("Cache-Control = %q, want no-store", got)

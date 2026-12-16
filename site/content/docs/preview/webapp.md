@@ -94,6 +94,7 @@ The tabs appear once the browser has enrolled.
 | Tab | What it shows |
 | --- | --- |
 | **Dashboard** | **Node is Running** or **Node is Stopped**, the mesh's address, **Connections**, the **Node ID**, and **Start** and **Stop**. **Unenroll / Clear Identity** is at the bottom. |
+| **Agents** | Connect to and supervise remote ACP coding agents (`acp://<service>` or `<peer-id>/<service>`), start or resume sessions, approve held permission prompts, and replay buffered output after screen locks or reloads. |
 | **Config** | **Device**: the labels this browser enrolled with, whether the browser keeps the storage, and until when the current credential is valid. On a computer, **Local agent** connects an agent on that computer. The version is at the bottom. |
 
 **Connections** counts what the browser is connected to now: **Routers**,
@@ -118,9 +119,11 @@ credential that lapsed while the app was closed is renewed when the app
 opens.
 
 The mesh also rotates its signing key every 24 hours and keeps the old key
-for one more hour. A credential issued under a key that retired cannot be
-renewed. So a browser that stayed closed for more than about 25 hours shows
-**The mesh no longer accepts this device** and **Rejoin the mesh**. Paste a
+for one more hour. The app renews its credential right after a rotation, but
+only while it is open. A credential issued under a key that retired cannot be
+renewed. So a browser that stayed closed through a rotation and the hour
+after it shows **The mesh no longer accepts this device** and **Rejoin the
+mesh**. That takes at most about 25 hours closed, and as little as one hour. Paste a
 new token or code from `agentmesh-one token create`, tap **Join with token**, then
 **Join**, or tap **Sign in** again. The browser keeps its Node ID. A banned
 device cannot rejoin with its key. **Unenroll / Clear Identity** on that screen resets it, and so does
@@ -198,6 +201,28 @@ The operator sets up four things:
   that is `web.allowedOrigins`.
 - The mesh policy binds `mesh:role:node` to the people who may join, or to
   `mesh:system:authenticated` for everyone the provider signs in.
+
+## Supervise remote coding agents (ACP)
+
+Once enrolled, the **Agents** tab lets a phone or desktop browser connect
+directly to a remote `agentmesh-node` ACP supervisor (`acp://<service>`) over
+Noise-encrypted libp2p streams with no inbound firewall ports:
+
+- **QR deep links:** `agentmesh-node acp serve --dir . --require-pair-code` and
+  `agentmesh-node pair` print a QR code and fragment link of the form
+  `<page address>#server=<mesh>&acp=<peer-id>/<service>[&session=<id>][&pair_code=<code>]`.
+  The fragment never travels to an HTTP server, the page strips it from the
+  address bar immediately, and any single-use `pair_code` stays strictly in
+  memory until redeemed (never saved in `localStorage` or `sessionStorage`).
+- **Discovery and resume:** Tap **Discover** (or enter `acp://devbox`) to find
+  ACP hosts on the mesh. If the phone locks or the browser reloads while an
+  agent is holding a `session/request_permission` prompt, the page resumes its
+  Node ID from IndexedDB and replays the session and approval card from the
+  devbox's SQLite WAL (`acp.db`).
+
+See the [Remote coding agents (ACP) guide](../../guides/acp/#mobile-integration-ios-and-android)
+for end-to-end devbox setup, iOS/Android PWA installation, `ntfy` wake-ups, and
+desktop editor integrations.
 
 ## Use the node from an agent on your computer
 
@@ -286,6 +311,13 @@ agent does, it can still read the tool list, and read and change the results of
 your calls.
 Chrome may ask whether the page can reach devices on your local network; allow
 it for this app. **Disconnect local agent** withdraws the tools.
+
+A browser with built-in WebMCP, such as the browser in the Codex desktop app,
+needs no relay and no pairing. In that browser the card is named **Browser
+agent**. Press **Offer tools to this browser's agent**, and the browser's agent
+calls the tools as this node. The relay works only in a browser without
+built-in WebMCP. The app in another browser is another node: join the mesh and
+pair the agent there.
 
 ## Requirements
 

@@ -181,6 +181,15 @@ func AttenuateBiscuitWithRand(rng io.Reader, biscuitData []byte, rule *api.TaskA
 
 // SealBiscuit cryptographically seals a Biscuit token so no further blocks can
 // be appended by a downstream holder.
+// ErrNotABiscuit reports that the supplied bytes are not a serialized Biscuit
+// token. Callers that seal real credentials before placing them on a P2P wire
+// distinguish this from a real sealing failure so synthetic non-Biscuit stubs
+// in unit tests remain distinguishable while real Biscuits fail closed.
+var ErrNotABiscuit = errors.New("not a serialized biscuit")
+
+// SealBiscuit seals raw Biscuit bytes so no further blocks can be appended.
+// SealBiscuitWithRand is SealBiscuit with an explicit random source (used by
+// deterministic conformance vector generators).
 func SealBiscuit(biscuitData []byte) ([]byte, error) {
 	return SealBiscuitWithRand(rand.Reader, biscuitData)
 }
@@ -197,6 +206,33 @@ func SealBiscuitWithRand(rng io.Reader, biscuitData []byte) ([]byte, error) {
 		return nil, fmt.Errorf("failed to seal biscuit: %w", err)
 	}
 	return sealed.Serialize()
+}
+
+// SealBiscuitForWire seals a real Biscuit idempotently before sending it over a
+// P2P wire surface so a remote peer cannot append tar_block attenuations
+// offline. Already-sealed Biscuits are returned as-is. If raw is not a
+// serialized Biscuit, ErrNotABiscuit is returned; any failure while sealing a
+// valid Biscuit returns a non-ErrNotABiscuit error so callers fail closed.
+func SealBiscuitForWire(raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, ErrNotABiscuit
+	}
+	b, err := biscuit.Unmarshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrNotABiscuit, err)
+	}
+	sealed, err := b.Seal(rand.Reader)
+	if err != nil {
+		if strings.Contains(err.Error(), "already sealed") {
+			return append([]byte(nil), raw...), nil
+		}
+		return nil, fmt.Errorf("failed to seal biscuit for wire: %w", err)
+	}
+	out, err := sealed.Serialize()
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize sealed biscuit: %w", err)
+	}
+	return out, nil
 }
 
 // ExtractTaskRules validates an inbound Biscuit's appended blocks and returns
@@ -428,6 +464,17 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 		addedFacts[factStr] = true
 		return nil
 	}
+	addedRules := make(map[string]bool)
+	addRule := func(pr api.PolicyRule) error {
+		if addedRules[pr.Text] {
+			return nil
+		}
+		if err := builder.AddAuthorityRule(pr.Rule); err != nil {
+			return err
+		}
+		addedRules[pr.Text] = true
+		return nil
+	}
 
 	if err := addFact(biscuit.Fact{Predicate: biscuit.Predicate{
 		Name: api.FactExpiration,
@@ -494,13 +541,11 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 	// stay siloed per role, and merging keeps fact counts flat regardless of how many roles match.
 	var allServices []string
 	var allTargets []string
-	// Narrowed grants (PolicyRole.http) are minted per entry: they are keyed
-	// by the entry they narrow, so there is nothing to merge across roles.
-	var allHTTP []*api.HTTPGrant
 	// What the holder may serve. A delegated subject serves nothing: it is a
 	// caller the actor node speaks for, not a member that publishes.
 	var allPublish []string
 	var allIngress []*api.IngressGrant
+	var allowIngressDocs bool
 	for _, role := range roles {
 		if err := addFact(biscuit.Fact{Predicate: biscuit.Predicate{
 			Name: api.FactRole,
@@ -526,11 +571,25 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 		if pr, ok := rolesMap[role]; ok {
 			plainServices, narrowed := api.SplitHTTPGrants(pr)
 			allServices = append(allServices, plainServices...)
-			allHTTP = append(allHTTP, narrowed...)
+			for _, g := range narrowed {
+				grantRules, rErr := api.BuildRoleHTTPGrantRules(role, g)
+				if rErr != nil {
+					errs = append(errs, fmt.Errorf("failed to build http grant rules for role %s: %w", role, rErr))
+					continue
+				}
+				for _, gr := range grantRules {
+					if err := addRule(gr); err != nil {
+						errs = append(errs, fmt.Errorf("failed to add http grant rule for role %s: %w", role, err))
+					}
+				}
+			}
 			allTargets = append(allTargets, pr.AllowedTargets...)
 			if !delegated {
 				allPublish = append(allPublish, pr.AllowedPublish...)
 				allIngress = append(allIngress, pr.AllowedIngress...)
+				if pr.GetAllowIngressDocuments() {
+					allowIngressDocs = true
+				}
 			}
 
 			for _, customEntry := range pr.CustomDatalog {
@@ -561,13 +620,6 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 			errs = append(errs, fmt.Errorf("failed to add service fact: %w", err))
 		}
 	}
-	for _, g := range allHTTP {
-		for _, fact := range api.BuildHTTPGrantFacts(g) {
-			if err := addFact(fact); err != nil {
-				errs = append(errs, fmt.Errorf("failed to add http grant fact: %w", err))
-			}
-		}
-	}
 	for _, fact := range api.BuildTargetDatalogFacts(allTargets) {
 		if err := addFact(fact); err != nil {
 			errs = append(errs, fmt.Errorf("failed to add target fact: %w", err))
@@ -581,6 +633,11 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 	for _, fact := range api.BuildIngressDatalogFacts(allIngress) {
 		if err := addFact(fact); err != nil {
 			errs = append(errs, fmt.Errorf("failed to add ingress fact: %w", err))
+		}
+	}
+	if allowIngressDocs {
+		if err := addFact(api.MarkerFact(api.FactGrantedIngressDocuments)); err != nil {
+			errs = append(errs, fmt.Errorf("failed to add ingress documents grant fact: %w", err))
 		}
 	}
 
@@ -832,7 +889,7 @@ func extractPeerID(trustedPublicKeys []ed25519.PublicKey, biscuitData []byte, ti
 	}
 
 	if len(facts) == 0 {
-		return "", fmt.Errorf("no %s fact found in biscuit. Authorizer state: %s", api.FactNode, authorizer.PrintWorld())
+		return "", fmt.Errorf("no %s fact found in biscuit", api.FactNode)
 	}
 
 	// Extract value from fact
@@ -957,6 +1014,27 @@ func RequireIngress(b *biscuit.Biscuit, key ed25519.PublicKey, svcType, svcName,
 	}
 	if err := authorizer.Authorize(); err != nil {
 		return fmt.Errorf("credential does not grant %s ingress for %s://%s: %w", mode, svcType, svcName, err)
+	}
+	return nil
+}
+
+// RequireIngressDocuments reports whether the credential grants publishing
+// signed read-only ingress documents in the mesh directory: api.IngressDocumentPolicies
+// over the token's granted_ingress_documents(true) fact or mesh policy rules
+// derived from PolicyRole.allow_ingress_documents or EgressDestination.
+func RequireIngressDocuments(b *biscuit.Biscuit, key ed25519.PublicKey, policyRules []biscuit.Rule, timeout time.Duration) error {
+	authorizer, err := newAuthorizer(b, key, timeout)
+	if err != nil {
+		return fmt.Errorf("failed to create authorizer: %w", err)
+	}
+	for _, r := range policyRules {
+		authorizer.AddRule(r)
+	}
+	for _, p := range api.IngressDocumentPolicies {
+		authorizer.AddPolicy(p)
+	}
+	if err := authorizer.Authorize(); err != nil {
+		return fmt.Errorf("credential does not grant publishing ingress documents: %w", err)
 	}
 	return nil
 }

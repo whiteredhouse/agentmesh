@@ -28,10 +28,14 @@ works."""
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, AsyncIterator
 
 import httpx
+import trio
 
+from .biscuit import NotABiscuitError, seal_biscuit_for_wire
+from .host import HANGUP_GRACE
 from .libp2p_http import MESH_PATH_PREFIX, StreamedResponse, open_http_request
 
 if TYPE_CHECKING:
@@ -56,15 +60,29 @@ def split_mesh_url(url: httpx.URL) -> tuple[str, str, str]:
 
 
 class _BodyStream(httpx.AsyncByteStream):
-    def __init__(self, response: StreamedResponse) -> None:
+    def __init__(self, response: StreamedResponse, request: httpx.Request) -> None:
         self._response = response
+        self._request = request
+        timeout_options = request.extensions.get("timeout")
+        timeout = timeout_options.get("read") if isinstance(timeout_options, dict) else None
+        self._read_timeout = math.inf if timeout is None else timeout
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        async for chunk in self._response.iter_body():
+        body = self._response.iter_body()
+        while True:
+            try:
+                with trio.fail_after(self._read_timeout):
+                    chunk = await anext(body)
+            except StopAsyncIteration:
+                return
+            except trio.TooSlowError as err:
+                raise httpx.ReadTimeout("timed out reading the mesh response body", request=self._request) from err
             yield chunk
 
     async def aclose(self) -> None:
-        await self._response.aclose()
+        with trio.CancelScope(shield=True):
+            with trio.move_on_after(HANGUP_GRACE):
+                await self._response.aclose()
 
 
 class MeshTransport(httpx.AsyncBaseTransport):
@@ -80,8 +98,18 @@ class MeshTransport(httpx.AsyncBaseTransport):
         peer_text, service, target = split_mesh_url(request.url)
         peer_id = await self._session._egress_peer(peer_text, service)  # noqa: SLF001 - the session's verified egress path, not a caller option
         body = await request.aread()
-        headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in request.headers.raw}
-        biscuit = getattr(self._session, "biscuit", None) or self._session.mesh.credential.biscuit
+        headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in request.headers.raw]
+        biscuit = getattr(self._session, "biscuit", None)
+        if biscuit is None:
+            sealed_fn = getattr(self._session.mesh, "sealed_biscuit", None)
+            if callable(sealed_fn):
+                biscuit = sealed_fn()
+            else:
+                raw = self._session.mesh.credential.biscuit
+                try:
+                    biscuit = seal_biscuit_for_wire(raw)
+                except NotABiscuitError:
+                    biscuit = raw
         response = await open_http_request(
             self._session.host,
             peer_id,
@@ -92,7 +120,7 @@ class MeshTransport(httpx.AsyncBaseTransport):
             body=body,
             timeout=self._timeout,
         )
-        return httpx.Response(response.status, headers=list(response.headers.items()), stream=_BodyStream(response), request=request)
+        return httpx.Response(response.status, headers=response.raw_headers, stream=_BodyStream(response, request), request=request)
 
 
 __all__ = ("MESH_PATH_PREFIX", "MeshTransport", "split_mesh_url")

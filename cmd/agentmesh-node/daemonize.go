@@ -54,6 +54,18 @@ func daemonizeRun(socketPath string) error {
 		return nil
 	}
 
+	wantLocalGateway := gatewayFlag || gatewayModeFlag != ""
+	if !wantLocalGateway && configFile != "" {
+		cfg, cfgErr := node.LoadNodeConfig(configFile)
+		if cfgErr != nil {
+			logger.Warnw("Failed to inspect node config for gateway mode", "path", configFile, "error", cfgErr)
+		} else if cfg != nil {
+			if cfg.Gateway.Enabled || cfg.Gateway.Mode != "" || len(cfg.Gateway.Providers) > 0 {
+				wantLocalGateway = true
+			}
+		}
+	}
+
 	enrolled, controlPlane, err := storedEnrollment(dataDir)
 	if errors.Is(err, node.ErrStoreLocked) {
 		fmt.Printf("agentmesh-node is already running%s: %s is in use.\n", runningPIDSuffix(dataDir), dataDir)
@@ -62,7 +74,7 @@ func daemonizeRun(socketPath string) error {
 	if err != nil {
 		return err
 	}
-	if !enrolled && bootstrapTokenFlag == "" && bootstrapTokenPathFlag == "" && jwtFlag == "" && jwtPathFlag == "" {
+	if !wantLocalGateway && !enrolled && bootstrapTokenFlag == "" && bootstrapTokenPathFlag == "" && jwtFlag == "" && jwtPathFlag == "" {
 		target := controlPlane
 		if target == "" {
 			target = "<control-plane-url>"
@@ -106,7 +118,7 @@ func daemonizeRun(socketPath string) error {
 
 	pidPath := filepath.Join(dataDir, daemonPIDFile)
 	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(child.Process.Pid)), 0644); err != nil {
-		logger.Warnf("Failed to write %s: %v", pidPath, err)
+		logger.Warnw("Failed to write daemon PID file", "path", pidPath, "error", err)
 	}
 
 	exited := make(chan error, 1)
@@ -134,7 +146,7 @@ func storedEnrollment(dataDir string) (bool, string, error) {
 	}
 	defer func() {
 		if err := store.Close(); err != nil {
-			logger.Errorf("closing store: %v", err)
+			logger.Errorw("Failed to close store", "error", err)
 		}
 	}()
 	identity, _ := store.LoadIdentity()
@@ -304,7 +316,19 @@ func confirmPurge(dataDir string) error {
 // removes exactly these and never the directory itself, since --data-dir can
 // point at a directory that holds unrelated files.
 func nodeStateFiles() []string {
-	return []string{node.StoreFile, daemonTokenFile, daemonPIDFile, daemonLogFile}
+	return []string{
+		node.StoreFile,
+		daemonTokenFile,
+		daemonPIDFile,
+		daemonLogFile,
+		"usage.db",
+		"usage.db-wal",
+		"usage.db-shm",
+		"acp.db",
+		"acp.db-wal",
+		"acp.db-shm",
+		node.DefaultOperatorSocketName,
+	}
 }
 
 // purgeDataDir deletes all local node state, so the next start behaves like a

@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/httpsig"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
@@ -74,8 +76,17 @@ func candidatesFromInfo(ctx context.Context, info *api.ControlPlaneInfoResponse)
 	seen := map[peer.ID]bool{}
 	for _, r := range info.GetRouters() {
 		id, err := peer.Decode(r.GetPeerId())
-		if err != nil || seen[id] {
+		if err != nil {
+			logger.Warnf("[Router] Skipping router entry in /info with invalid peer_id %q: %v", r.GetPeerId(), err)
 			continue
+		}
+		if seen[id] {
+			continue
+		}
+		ingressURL, urlErr := api.ValidateIngressURL(r.GetIngressUrl())
+		if urlErr != nil {
+			logger.Warnf("[Router] Ignoring invalid ingress_url %q advertised for router %s: %v", r.GetIngressUrl(), id, urlErr)
+			ingressURL = ""
 		}
 		// A dnsaddr resolves to every router behind the name; only the peer
 		// this entry is about carries its labels and load.
@@ -89,7 +100,7 @@ func candidatesFromInfo(ctx context.Context, info *api.ControlPlaneInfoResponse)
 				Labels:          r.GetLabels(),
 				Connections:     int(r.GetConnections()),
 				ConnectionLimit: int(r.GetConnectionLimit()),
-				IngressURL:      r.GetIngressUrl(),
+				IngressURL:      ingressURL,
 			})
 		}
 	}
@@ -157,13 +168,76 @@ func selectRouters(cands []routerCandidate, k int, selector, prefer map[string]s
 // built later.
 func (n *AgentMeshNode) setRouterCatalog(cands []routerCandidate) {
 	n.mu.Lock()
+	prevBase := n.publicIngressBaseURLLocked()
 	n.routerCatalog = cands
+	nextBase := n.publicIngressBaseURLLocked()
 	n.mu.Unlock()
 	if n.Host != nil {
 		for _, c := range cands {
 			n.Host.Peerstore().AddAddrs(c.ID, c.Addrs, peerstore.PermanentAddrTTL)
 		}
 	}
+	if nextBase != prevBase && n.services != nil {
+		n.triggerReprovide()
+	}
+}
+
+func (n *AgentMeshNode) publicIngressBaseURLLocked() string {
+	if n.Host == nil {
+		return ""
+	}
+	peerSuffix := "/" + n.Host.ID().String()
+	// Prefer an attached router with a valid IngressURL; fall back to any catalog
+	// router. Pick deterministically (sorted by URL) so multi-router meshes with
+	// shuffled /info entries never flap Signature-Agent or pre-signed authorities.
+	var attachedURLs []string
+	var fallbackURLs []string
+	for _, c := range n.routerCatalog {
+		u := strings.TrimSuffix(strings.TrimSpace(c.IngressURL), "/")
+		if u == "" {
+			continue
+		}
+		if n.attached[c.ID] {
+			attachedURLs = append(attachedURLs, u)
+		} else {
+			fallbackURLs = append(fallbackURLs, u)
+		}
+	}
+	if len(attachedURLs) > 0 {
+		sort.Strings(attachedURLs)
+		return attachedURLs[0] + peerSuffix
+	}
+	if len(fallbackURLs) > 0 {
+		sort.Strings(fallbackURLs)
+		return fallbackURLs[0] + peerSuffix
+	}
+	return ""
+}
+
+// PublicIngressBaseURL returns "<router_ingress_url>/<peer_id>" from an
+// attached router (falling back to any router in the catalog with external
+// ingress enabled), or "" when no router advertises an ingress URL.
+func (n *AgentMeshNode) PublicIngressBaseURL() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.publicIngressBaseURLLocked()
+}
+
+func (n *AgentMeshNode) ingressAuthority() string {
+	base := n.PublicIngressBaseURL()
+	if base == "" {
+		return ""
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		logger.Warnf("[Router] Failed to parse public ingress base URL %q: %v", base, err)
+		return ""
+	}
+	norm, err := httpsig.NormalizeAuthority(u.Host, u.Scheme)
+	if err != nil {
+		return strings.ToLower(u.Host)
+	}
+	return norm
 }
 
 func (n *AgentMeshNode) routerCandidates() []routerCandidate {
@@ -239,12 +313,17 @@ func (n *AgentMeshNode) RefreshRouters(ctx context.Context) error { return n.ref
 // monitor top up from the others.
 func (n *AgentMeshNode) detach(router peer.ID) {
 	n.mu.Lock()
+	prevBase := n.publicIngressBaseURLLocked()
 	delete(n.attached, router)
+	nextBase := n.publicIngressBaseURLLocked()
 	n.mu.Unlock()
 	if n.connMgr != nil {
 		n.connMgr.Unprotect(router, routerTag)
 	}
 	n.refreshRelays()
+	if nextBase != prevBase && n.services != nil {
+		n.triggerReprovide()
+	}
 }
 
 func (n *AgentMeshNode) isAttached(router peer.ID) bool {

@@ -35,6 +35,10 @@ const (
 	// MCPProtocolID is the libp2p protocol identifier for Model Context Protocol streams.
 	MCPProtocolID protocol.ID = "/mesh/mcp/1.0.0"
 
+	// ACPProtocolID is the libp2p protocol identifier for Agent Client Protocol
+	// remote supervision streams.
+	ACPProtocolID protocol.ID = "/mesh/acp/1.0.0"
+
 	// AuthProtocolID is the libp2p protocol identifier for the zero-trust auth handshake.
 	AuthProtocolID protocol.ID = "/mesh/auth/1.0.0"
 
@@ -351,6 +355,10 @@ const (
 	// mesh, served by a node that enforces policy on them. The name is the
 	// destination hostname: egress://api.github.com
 	EgressServicePrefix = "egress://"
+
+	// ACPServicePrefix is the scheme prefix for Agent Client Protocol
+	// supervisor services hosted on remote dev boxes: acp://<service-name>
+	ACPServicePrefix = "acp://"
 )
 
 // ============================================================================
@@ -369,6 +377,9 @@ const (
 
 	// ServiceTypeStringEgress is the string identifier for egress destinations.
 	ServiceTypeStringEgress = "egress"
+
+	// ServiceTypeStringACP is the string identifier for ACP supervisor services.
+	ServiceTypeStringACP = "acp"
 )
 
 // ParseServiceType converts a string identifier (e.g. from JSON or REST) to the ServiceType protobuf enum.
@@ -382,6 +393,8 @@ func ParseServiceType(s string) (ServiceType, error) {
 		return ServiceType_SERVICE_TYPE_A2A, nil
 	case ServiceTypeStringEgress:
 		return ServiceType_SERVICE_TYPE_EGRESS, nil
+	case ServiceTypeStringACP:
+		return ServiceType_SERVICE_TYPE_ACP, nil
 	default:
 		return ServiceType_SERVICE_TYPE_UNSPECIFIED, fmt.Errorf("invalid service type: %s", s)
 	}
@@ -398,6 +411,8 @@ func ServiceTypeToString(t ServiceType) (string, error) {
 		return ServiceTypeStringA2A, nil
 	case ServiceType_SERVICE_TYPE_EGRESS:
 		return ServiceTypeStringEgress, nil
+	case ServiceType_SERVICE_TYPE_ACP:
+		return ServiceTypeStringACP, nil
 	default:
 		return "", fmt.Errorf("invalid or unspecified service type")
 	}
@@ -420,11 +435,13 @@ var (
 	//   (#(.*))?          - Group 8 & 9: Fragment (optional)
 	rfc3986URIRegex = regexp.MustCompile(`^(([^:/?#]+):)?(//([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?`)
 
-	// dnsNameRegex is adapted from govalidator's DNSName pattern.
-	// Reference: https://github.com/asaskevich/govalidator/blob/3dd3875e2b081a20d6eed935913a482fea14ecd0/patterns.go#L29
-	// It is adapted to allow underscores and asterisks (wildcards).
-	// The asterisk '*' can only be at the very beginning (e.g., "*.example.com") or at the very end (e.g., "example.*").
-	dnsNameRegex = regexp.MustCompile(`^(\*\.)?([a-zA-Z0-9_]{1}[a-zA-Z0-9_-]{0,62}){1}(\.[a-zA-Z0-9_]{1}[a-zA-Z0-9_-]{0,62})*(\.\*)?[\._]?$`)
+	// dnsNameRegex validates a service name or hostname pattern: labels of 1..63
+	// characters of [a-zA-Z0-9_-] starting and ending with [a-zA-Z0-9_] (RFC 1035
+	// label boundaries with underscores permitted for service names), optionally
+	// anchored with a single leading "*." or a single trailing ".*" (never both,
+	// and never a trailing dot). Aligned with sdk/js/src/tar.ts and
+	// sdk/python/src/agent_mesh/tar.py.
+	dnsNameRegex = regexp.MustCompile(`^(?:\*\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*|[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*(?:\.\*)?)$`)
 )
 
 // ParseServiceTarget parses a service target string into its type (scheme) and name components.

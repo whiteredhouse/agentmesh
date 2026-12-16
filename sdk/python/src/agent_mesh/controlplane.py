@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional, Sequence, Union
 
 from google.protobuf.timestamp_pb2 import Timestamp
-from google.protobuf.unknown_fields import UnknownFieldSet
 
 from . import challenges
 from ._proto import agentmesh_pb2 as pb
@@ -154,15 +153,33 @@ def verify_keys_response(resp: pb.KeysResponse, trusted: Sequence[bytes], now_ms
     return keys
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses every 3xx redirect so Authorization and PoP challenge headers are
+    never forwarded across origins or downgraded from https:// to http://."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+    def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[no-untyped-def]
+        # Raise HTTPError directly without calling super().http_error_302(), which
+        # reads the redirect response body unboundedly before refusing.
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def _urllib_transport(timeout: float) -> Transport:
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+
     def send(method: str, url: str, headers: Mapping[str, str], body: Optional[bytes]) -> tuple[int, bytes, Mapping[str, str]]:
         req = urllib.request.Request(url, data=body, method=method, headers=dict(headers))
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme validated by the client
+            with opener.open(req, timeout=timeout) as resp:  # noqa: S310 - scheme validated by the client
                 return resp.status, resp.read(_MAX_RESPONSE_BYTES + 1), dict(resp.headers)
         except urllib.error.HTTPError as err:
-            resp_headers = dict(err.headers) if err.headers is not None else {}
-            return err.code, err.read(_MAX_RESPONSE_BYTES + 1), resp_headers
+            with err:
+                resp_headers = dict(err.headers) if err.headers is not None else {}
+                return err.code, err.read(_MAX_RESPONSE_BYTES + 1), resp_headers
 
     return send
 
@@ -348,8 +365,6 @@ class ControlPlaneClient:
             ),
         )
         resp = pb.PolicyConfigGetResponse.FromString(body)
-        if len(UnknownFieldSet(resp)) > 0:
-            raise ValueError("control plane predates datalog_rules in its policy response; upgrade the control plane")
         return list(resp.datalog_rules)
 
     def _request_with_challenge(

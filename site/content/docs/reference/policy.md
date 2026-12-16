@@ -7,8 +7,8 @@ aliases:
 ---
 
 The mesh policy is one document held by the control plane: a list of roles,
-a list of bindings, a list of egress destinations, and an optional list of
-`attested_claims`. It is posted as JSON
+a list of bindings, a list of egress destinations, an optional list of
+`attested_claims`, and an optional `gateway_policy`. It is posted as JSON
 (protojson of `PolicyConfig` in `api/agentmesh.proto`) to `POST /policies`, read
 back from `GET /admin/policy`, edited in the console, or given to
 `agentmesh-one --policy-file` for first boot.
@@ -64,12 +64,15 @@ notice.
 
 ## Roles
 
+`mesh:role:node` and `mesh:role:router` are reserved component roles that describe the infrastructure binary type and are fixed at enrollment. Any other name defines a custom access role describing permitted services and targets, attached dynamically through policy bindings. See the [custom node roles guide](../../guides/custom-node-roles/).
+
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | string, required, unique | The role name. `mesh:role:node` and `mesh:role:router` are the roles that the two binaries request at enrollment. Any other name is an ordinary role. |
+| `name` | string, required, unique | The role name. `mesh:role:node` and `mesh:role:router` are reserved component roles that the two binaries request at enrollment. Any other name defines a custom access role. |
 | `allowed_services` | list of service patterns | Services that holders may call. |
 | `allowed_publish` | list of service patterns | Services that holders may serve. A router keeps a member's directory record only for a service its credential grants here, and a caller sends a request to a provider it reached by name only when the provider's credential does. If absent, holders may publish nothing but an egress destination whose `served_by` selects them. See [Publishing](#publishing). |
 | `allowed_ingress` | list of ingress grants | Inbound services (`a2a`, `mcp`, `inference`, or `*`) that holders may expose on router HTTP ingress. Each entry has `services` (required) and optional `allowed_auth_modes` (`INGRESS_AUTH_MODE_EDGE`, `INGRESS_AUTH_MODE_PASSTHROUGH`; empty grants `EDGE` only). See the [external ingress guide](../../guides/external-ingress/). |
+| `allow_ingress_documents` | bool | Permits holders to publish signed read-only ingress documents under their peer key in the mesh directory (`/ingress/<peer_id>/<path>`). Egress destinations using `signing.publish_public_key` or `ingress_documents` grant this automatically to their `served_by` nodes. |
 | `allowed_targets` | list of target patterns | Nodes that holders may call. `*` means any node. If absent, holders may call no node. |
 | `allowed_labels` | list of label patterns | Labels that a node holding this role may declare at enrollment. If absent, no labels may be declared. |
 | `custom_datalog` | list of Datalog statements | Facts are minted into the credentials of holders. Rules are distributed to nodes and applied when a holder is verified. |
@@ -77,7 +80,7 @@ notice.
 
 ### Service patterns
 
-`type://name`. The types are `mcp`, `inference`, `a2a`, `egress` and
+`type://name`. The types are `mcp`, `inference`, `a2a`, `acp`, `egress` and
 `system`. The control plane checks the form of an entry and not the type, so
 a type outside this list passes too. `name` is dot-separated labels, each 1
 to 63 characters of `[a-zA-Z0-9_-]` with no leading `-`. A `/path` after the
@@ -287,8 +290,13 @@ and UTF-8 (for example `group:Engineering Team`), and may not contain `"`,
 
 `role:` is not a member, because a role cannot grant a role. A bootstrap
 token enrollment carries no OIDC claims. Such a node receives the token's
-role and the roles bound to `mesh:system:authenticated` or to its
-`node:<peer-id>`. A binding on claims adds nothing to such a node.
+component role (`mesh:role:node`) and any access roles bound to
+`mesh:system:authenticated` or to its `node:<peer-id>`. A binding on claims
+adds nothing to such a node. Roles bound to `node:<peer-id>` take effect via
+distributed Datalog rules without updating the node's Biscuit credential, so the
+credential still lists only `mesh:role:node` while policy evaluation authorizes
+the calls. Grants propagate within the sync jitter window (0–90 seconds by
+default); see the [custom node roles guide](../../guides/custom-node-roles/).
 
 ## Egress destinations
 
@@ -310,6 +318,9 @@ their own, and `type: egress` in `agentmesh-node.yaml` is refused.
 | `ports` | Allowed TCP destination ports when `mode` is `EGRESS_MODE_TCP` (for example, `[5432]`). Required in that mode. Each port is from 1 to 65535. |
 | `preserve_host` | Keep the destination hostname (`name`) in the `Host` header when `target_url` points at an operator inspection chain. |
 | `forward_context` | Forward `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Claims`, `X-Mesh-Labels`, `X-Mesh-Actor-Node`, and `X-Mesh-Task` to `target_url` when `target_url` is an operator inspection chain. |
+| `signing` | `HTTPMessageSignature` configuring outbound RFC 9421 HTTP message signing (and optional RFC 9530 `Content-Digest` / `Signature-Agent`), applied after inspection, transforms, and credential brokering. See [HTTP message signing](#http-message-signing). |
+| `transforms` | List of `EgressTransform` rules applying stateless header and JSON body mutations after inspection and before credential brokering and signing. See [Request transforms](#request-transforms). |
+| `ingress_documents` | List of `EgressIngressDocument` templates that serving nodes sign and publish into the mesh directory at `GET/HEAD /ingress/<peer_id>/<path>`. See [Ingress documents](#ingress-documents). |
 
 ### Credential brokers
 
@@ -333,8 +344,8 @@ None of the fields in `broker` is a secret value:
   plane and calls AWS STS `AssumeRoleWithWebIdentity`:
   - `role_arn`: required. IAM role ARN to assume.
   - `session_policy`: optional IAM session policy JSON template intersected with
-    the caller's `TaskAuthorizationRule` (`allowed_permissions` $\rightarrow$
-    `Action`, `allowed_resources` $\rightarrow$ `Resource`).
+    the caller's `TaskAuthorizationRule` (`allowed_permissions` →
+    `Action`, `allowed_resources` → `Resource`).
 - **`platform_identity`** (`PlatformIdentity`): uses the egress node's own
   ambient cloud identity (such as the GCE/GKE metadata server) narrowed by
   `scopes`.
@@ -362,6 +373,95 @@ credential:
     `response_trailer_mode`.
   - `allow_mode_override`, `message_timeout` (default `200ms`),
     `failure_mode_allow` (default `false`), `max_buffered_bytes`.
+
+### HTTP message signing
+
+`signing` (`HTTPMessageSignature`) signs outbound HTTP egress requests per
+RFC 9421 after inspection, transforms, and credential brokering:
+
+- **`key`** (`string`, required): file name in `--secrets-dir` holding one or
+  more PEM private keys (ES256 P-256 or Ed25519). The first key signs; all keys
+  publish in JWKS for rotation.
+- **`label`** (`string`): RFC 9421 signature label (default `"sig1"`).
+- **`disable_content_digest`** (`bool`): disable RFC 9530 `Content-Digest`
+  (`sha-256`) on request bodies (default `false`).
+- **`extra_headers`** (`repeated string`): extra lowercase HTTP header names to
+  cover when present (core always covers `@method`, `@authority`, `@path`,
+  `@query`, and `content-digest`, `content-type`, `authorization`, and
+  `signature-agent` when present).
+- **`tag`** (`string`): optional RFC 9421 `tag` parameter (for example
+  `"web-bot-auth"`).
+- **`publish_public_key`** (`bool`): opt-in publishing of
+  `.well-known/jwks.json` and `.well-known/http-message-signatures-directory`
+  under `/ingress/<peer_id>/...` (default `false`).
+- **`key_directory_url`** (`string`): optional URL emitted in `Signature-Agent`
+  (supports `{{ingress_url}}/...`).
+- **`max_body_bytes`** (`uint32`): request body buffer cap for transforms and
+  `Content-Digest` (default 4 MiB; larger bodies fail closed with `413`).
+
+### Request transforms
+
+Each entry of `transforms` (`EgressTransform`) runs after inspection and before
+credential brokering and signing so transforms never see brokered secrets and
+RFC 9421 signatures cover the rewritten request:
+
+- **`match`** (`EgressTransformMatch`): optional filter by `methods`,
+  `path_prefix`, and `json_equals` (dot-separated JSON object paths).
+- **`set_headers`** / **`default_headers`** (`map<string, string>`): set headers
+  unconditionally or only when absent (security-sensitive headers such as
+  `Authorization`, `Cookie`, `Host`, `Signature*`, `Content-Digest`, and
+  `X-Mesh-*` are rejected). Values support `{{ingress_url}}`, `{{peer_id}}`,
+  `{{destination}}`, `{{key_id}}`, and `{{uuid}}`.
+- **`set_json`** (`repeated EgressJSONMutation`): set JSON object fields via
+  `path` segments, `value`, optional `raw_json`, and `only_if_absent`.
+
+### Ingress documents
+
+Each entry of `ingress_documents` (`EgressIngressDocument`) declares a
+read-only document signed and published by the serving node into the mesh
+directory at `GET/HEAD /ingress/<peer_id>/<path>`:
+
+- **`path`** (`string`, required): relative path such as
+  `.well-known/ucp-profile.json`.
+- **`content_type`** (`string`): media type from the non-executable allowlist
+  (default `"application/json"`).
+- **`body_template`** (`string`, required): UTF-8 body template supporting
+  `{{ingress_url}}`, `{{peer_id}}`, `{{destination}}`, `{{key_id}}`,
+  `{{public_jwk}}`, and `{{public_jwks}}`.
+- **`headers`** (`map<string, string>`): optional extra headers from the
+  ingress document allowlist.
+
+## Gateway policy (`gateway_policy`)
+
+`PolicyConfig.gateway_policy` (`GatewayPolicy` in `api/agentmesh.proto`) is an
+optional mesh guardrail block distributed to enrolled nodes in
+`GET /policies` and refreshed live on every policy update. When an OS-managed
+policy file (`/etc/agentmesh/managed-policy.yaml` on Unix, or
+`%ProgramData%\agentmesh\managed-policy.yaml` on Windows) is also present on a node,
+the two are merged with **strictest-wins** semantics—mesh policy only
+tightens local controls and can never loosen them.
+
+```json
+{
+  "gateway_policy": {
+    "locked_mode": "GATEWAY_MODE_MESH",
+    "mandatory_egress_floor": { "jurisdiction": "eu" },
+    "forbid_mesh_detach": true,
+    "forbid_static_local_api_keys": true,
+    "require_inspected_inference": true,
+    "max_session_ttl": "3600s"
+  }
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `locked_mode` | `GatewayMode` | Hard ceiling on allowed gateway modes (`GATEWAY_MODE_MESH` forbids `PUBLIC` and `BOTH`; `GATEWAY_MODE_OFFLINE` permits `OFFLINE` only). |
+| `mandatory_egress_floor` | `map<string, string>` | Label requirements AND-merged with any local `egress.require_labels`. |
+| `forbid_mesh_detach` | `bool` | Refuses `agentmesh-node detach` while attached to this mesh. |
+| `forbid_static_local_api_keys` | `bool` | Rejects direct static API keys on managed endpoints; requires OIDC/mesh credentials. |
+| `require_inspected_inference` | `bool` | Forces private inference through attested mesh inference or egress peers. |
+| `max_session_ttl` | `google.protobuf.Duration` | Positive upper bound on ephemeral `agentmesh-node wrap` session lifetimes. |
 
 ## Task-scoped attenuation (`TaskAuthorizationRule`)
 
@@ -399,11 +499,15 @@ At enrollment, refresh, and token exchange, the control plane mints into the
 credential one `role()` fact per role and the compiled `granted_*` facts of
 every role. For an identity that the identity provider authenticates, the
 control plane resolves the roles from the bindings. A member that enrolled
-with a bootstrap token gets only the token's role. The control
-plane also renders the policy as Datalog rules served as `datalog_rules` at
-`GET /policies`. Nodes, routers and SDK members fetch this text
-(`--control-plane-sync-interval`, 15 minutes for a node, 5 for a router) and
-add it to their authorizer as it arrives.
+with a bootstrap token receives only the token's component role (`mesh:role:node`)
+in its credential. Access roles bound to its `node:<peer-id>` are not written
+into the Biscuit, even on refresh. Instead, the control plane renders the
+policy as Datalog rules served as `datalog_rules` at `GET /policies` (e.g.
+`role("caller") <- node("...")`). Nodes, routers and SDK members fetch this text
+(`--control-plane-sync-interval`, 15 minutes for a node, 5 for a router;
+propagating within the sync jitter window of 0–90 seconds) and add it to their
+authorizer as it arrives. When a node presents its credential, effective
+permissions are derived from these synced rules during authorizer evaluation.
 
 At the destination node, in this order:
 
@@ -439,14 +543,18 @@ statements.
 | `target_restricted` | `true` | node rules, for a role with an `allowed_targets` entry other than `*` |
 | `granted_service_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/set/pattern | control plane and node rules |
 | `granted_publish_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/set/pattern | control plane and node rules, from `allowed_publish` and `served_by` |
+| `granted_ingress_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/set/pattern, auth mode | control plane and node rules, from `allowed_ingress` |
+| `granted_ingress_documents` | `true` | control plane and node rules, from `allow_ingress_documents` and `served_by` destinations with published keys or ingress documents |
 | `granted_target_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_facts` | fact, value/set/pattern | control plane and node rules |
-| `http_granted_service_exact`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/pattern | control plane and node rules, for an `http` entry |
+| `role_http_method_ok`, `role_http_path_ok` | role, type, key | role-scoped Datalog rules minted in Block 0 and shipped in `datalog_rules` for each `http` entry so two roles narrowing the same service key never combine methods and paths across roles |
+| `http_granted_service_exact`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/pattern | legacy baseline rules for direct `http` facts |
 | `granted_method` | type, key, set | control plane and node rules, for an `http` entry |
 | `granted_path_exact`, `granted_path_prefix` | type, key, set/prefix | control plane and node rules, for an `http` entry |
 | `granted_method_any`, `granted_path_any` | type, key | control plane and node rules, for an `http` entry with no `methods` or no `paths` |
 | `tar_block` | base64url `TaskAuthorizationRule` | holder, in appended blocks `1..k` |
 | `service` | type, name | destination node, per request |
 | `publish` | type, name | the router before it keeps a directory record, and a caller before it sends to a provider reached by name |
+| `ingress` | type, name, auth mode | the router before accepting or serving an external-ingress directory record (`"edge"` or `"passthrough"`) |
 | `connection_peer_id` | peer ID | destination node, per request |
 | `time` | date | destination node, per request |
 | `method` | string | destination node, on an HTTP request: the method as received; `CONNECT` on a tunnel |

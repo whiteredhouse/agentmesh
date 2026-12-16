@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/tlsinspect"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -47,6 +48,25 @@ const (
 
 	clientHelloReadTimeout = 5 * time.Second
 )
+
+// tunnelHandshakeTimeout bounds writes/reads during the CONNECT/Upgrade tunnel
+// handshake before raw bidirectional proxying begins. A var so tests can tighten it.
+var tunnelHandshakeTimeout = 10 * time.Second
+
+type egressTunnelPortKey struct{}
+
+// WithEgressTunnelPort attaches the verified requested TCP destination port to
+// the request context before ingress strips caller X-Mesh-* headers.
+func WithEgressTunnelPort(ctx context.Context, port int) context.Context {
+	return context.WithValue(ctx, egressTunnelPortKey{}, port)
+}
+
+// EgressTunnelPortFromContext returns the verified TCP tunnel port carried on
+// ctx, if any, bounded to valid TCP port numbers (1-65535).
+func EgressTunnelPortFromContext(ctx context.Context) (int, bool) {
+	p, ok := ctx.Value(egressTunnelPortKey{}).(int)
+	return p, ok && p >= 1 && p <= 65535
+}
 
 func (s *EgressService) isAllowedTCPPort(port int) bool {
 	if port <= 0 || port > 65535 {
@@ -213,10 +233,14 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 	defer func() { _ = clientConn.Close() }()
+	stopClientCancel := context.AfterFunc(ctx, func() { _ = clientConn.Close() })
+	defer stopClientCancel()
 
+	_ = clientConn.SetWriteDeadline(time.Now().Add(tunnelHandshakeTimeout))
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
+	_ = clientConn.SetWriteDeadline(time.Time{})
 
 	var reader io.Reader = clientConn
 	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
@@ -257,19 +281,28 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 	defer func() { _ = upstreamConn.Close() }()
+	stopUpstreamCancel := context.AfterFunc(ctx, func() { _ = upstreamConn.Close() })
+	defer stopUpstreamCancel()
 
 	start := time.Now()
+	_ = upstreamConn.SetWriteDeadline(time.Now().Add(tunnelHandshakeTimeout))
 	if _, err := upstreamConn.Write(rawHello); err != nil {
 		return
 	}
+	_ = upstreamConn.SetWriteDeadline(time.Time{})
 
 	var txBytes, rxBytes int64
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(upstreamConn, reader)
+		n, copyErr := io.Copy(upstreamConn, reader)
 		txBytes = int64(len(rawHello)) + n
+		if copyErr != nil {
+			_ = upstreamConn.Close()
+			_ = clientConn.Close()
+			return
+		}
 		if cw, ok := upstreamConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
@@ -278,7 +311,13 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 	}()
 	go func() {
 		defer wg.Done()
-		rxBytes, _ = io.Copy(clientConn, upstreamConn)
+		var copyErr error
+		rxBytes, copyErr = io.Copy(clientConn, upstreamConn)
+		if copyErr != nil {
+			_ = clientConn.Close()
+			_ = upstreamConn.Close()
+			return
+		}
 		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
@@ -357,9 +396,16 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	identity := node.GetRequestIdentity(r.Context())
+	identity := node.GetOutboundRequestIdentity(r.Context())
 	if len(identity) == 0 {
 		http.Error(w, "node has no credential yet", http.StatusServiceUnavailable)
+		return
+	}
+
+	floor, floorErr := node.effectiveEgressFloor()
+	if floorErr != nil {
+		recordEgressDecision(egressMetricDestination(node, host), egressOutcomeDeny)
+		refuse(w, http.StatusForbidden, "Forbidden: provider does not attest the egress floor", proxyStatusDenied)
 		return
 	}
 
@@ -373,7 +419,8 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 				refuse(w, http.StatusNotFound, "invalid egress service", proxyStatusDestinationNotFound)
 				return
 			}
-			if outsideLabels(requiredLabels, node.labels(), true) || outsideLabels(node.egressFloor(), node.labels(), true) {
+			attested := node.attestedLabels()
+			if outsideLabels(requiredLabels, attested, true) || outsideLabels(floor, attested, true) {
 				localLabelFailed = true
 			} else {
 				var localPID peer.ID
@@ -420,41 +467,84 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 		refuse(w, http.StatusNotFound, fmt.Sprintf("no provider found for egress://%s", host), proxyStatusDestinationNotFound)
 		return
 	}
-	// A provider that was heard from and refused is a verdict; one that
-	// never answered is not, and when every provider is in that state the
-	// caller is told so rather than told it was denied.
-	var denied bool
+	service := api.ServiceTypeStringEgress + "://" + host
+	var refusals []error
 	for _, p := range providers {
 		targetPeer, decErr := peer.Decode(p.GetPeerId())
 		if decErr != nil {
 			continue
 		}
-		if err := node.VerifyProvider(r.Context(), targetPeer, requiredLabels, api.ServiceTypeStringEgress+"://"+host); err != nil {
+		if err := node.VerifyProvider(r.Context(), targetPeer, requiredLabels, service); err != nil {
 			logger.Warnf("[Egress] CONNECT label gate refused egress to %s: %v", targetPeer, err)
-			denied = denied || !errors.Is(err, ErrProviderUnreachable)
+			refusals = append(refusals, err)
 			continue
 		}
 		forwardConnectTunnelToPeer(node, w, r, targetPeer, host, port, identity)
 		return
 	}
-	if !denied {
-		refuse(w, http.StatusBadGateway, "Bad Gateway: no provider answered", proxyStatusDestinationUnreachable)
-		return
+	status, text, errorType := connectRefusal(refusals, requiredLabels, node.egressFloor(), service)
+	if status == http.StatusForbidden {
+		recordEgressDecision(egressMetricDestination(node, host), egressOutcomeDeny)
 	}
-	recordEgressDecision(host, egressOutcomeDeny)
-	refuse(w, http.StatusForbidden, "Required labels not attested by provider", proxyStatusDenied)
+	refuse(w, status, text, errorType)
+}
+
+// connectRefusal is the answer to a CONNECT that no provider passed, from
+// the label gate's error for each provider tried. It answers as the egress
+// proxy does for one provider (labelGateStatus). A provider that was heard
+// from and refused is a verdict, so any refusal makes the answer a 403. An
+// authorizer that stopped at a run limit reached no verdict: with no refusal
+// the answer is 504 when the limit was time, which a retry may pass, and 500
+// otherwise. A provider that never answered is not a verdict either, and
+// only when no provider answered is the caller told so with a 502. The 403
+// names the check that failed when every provider that refused failed the
+// same one.
+func connectRefusal(errs []error, required, floor map[string]string, service string) (status int, text, errorType string) {
+	var denial string
+	var mixed bool
+	var limit error
+	for _, err := range errs {
+		if errors.Is(err, ErrProviderUnreachable) {
+			continue
+		}
+		if stopped, transient := authorizerLimit(err); stopped {
+			if limit == nil || transient {
+				limit = err
+			}
+			continue
+		}
+		d := labelGateDenial(err, required, floor, service)
+		mixed = mixed || (denial != "" && d != denial)
+		denial = d
+	}
+	switch {
+	case mixed:
+		return http.StatusForbidden, "Forbidden: no provider of " + service + " passed the label gate", proxyStatusDenied
+	case denial != "":
+		return http.StatusForbidden, denial, proxyStatusDenied
+	case limit != nil:
+		text, status := labelGateStatus(limit, "")
+		return status, text, proxyStatusInternalError
+	}
+	return http.StatusBadGateway, "Bad Gateway: no provider answered", proxyStatusDestinationUnreachable
 }
 
 func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *http.Request, targetPeer peer.ID, host string, port int, biscuitBytes []byte) {
-	dialCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	dialCtx, cancel := context.WithTimeout(allowLimitedEgressConn(r.Context()), 10*time.Second)
+	node.prepareEgressPeer(dialCtx, targetPeer.String())
 	meshConn, err := gostream.Dial(dialCtx, node.Host, targetPeer, "/libp2p-http")
 	cancel()
 	if err != nil {
+		logger.Warnf("[Egress] CONNECT dial to peer %s for %s:%d failed: %v", targetPeer, host, port, err)
 		refuse(w, http.StatusBadGateway, fmt.Sprintf("failed to dial egress peer: %v", err), proxyStatusConfigurationError)
 		return
 	}
+	meshConn = p2plimits.WrapResetOnClose(meshConn)
 	defer func() { _ = meshConn.Close() }()
+	stopMeshCancel := context.AfterFunc(r.Context(), func() { _ = meshConn.Close() })
+	defer stopMeshCancel()
 
+	_ = meshConn.SetDeadline(time.Now().Add(tunnelHandshakeTimeout))
 	reqLine := fmt.Sprintf("GET /egress/%s HTTP/1.1\r\nHost: %s:%d\r\nConnection: Upgrade\r\nUpgrade: %s\r\n%s: %d\r\n%s: %s\r\n\r\n",
 		host,
 		host,
@@ -466,6 +556,7 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 		base64.StdEncoding.EncodeToString(biscuitBytes),
 	)
 	if _, err := io.WriteString(meshConn, reqLine); err != nil {
+		logger.Warnf("[Egress] CONNECT send to peer %s for %s:%d failed: %v", targetPeer, host, port, err)
 		refuse(w, http.StatusBadGateway, "failed to send tunnel request to egress peer", proxyStatusConfigurationError)
 		return
 	}
@@ -473,6 +564,7 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	meshBuf := bufio.NewReader(meshConn)
 	resp, err := http.ReadResponse(meshBuf, r)
 	if err != nil {
+		logger.Warnf("[Egress] CONNECT read response from peer %s for %s:%d failed: %v", targetPeer, host, port, err)
 		refuse(w, http.StatusBadGateway, "failed to read tunnel response from egress peer", proxyStatusConfigurationError)
 		return
 	}
@@ -485,6 +577,7 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 		http.Error(w, strings.TrimSpace(string(body)), resp.StatusCode)
 		return
 	}
+	_ = meshConn.SetDeadline(time.Time{})
 
 	rc := http.NewResponseController(w)
 	clientConn, clientBuf, err := rc.Hijack()
@@ -493,10 +586,17 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 		return
 	}
 	defer func() { _ = clientConn.Close() }()
+	stopClientCancel := context.AfterFunc(r.Context(), func() {
+		_ = clientConn.Close()
+		_ = meshConn.Close()
+	})
+	defer stopClientCancel()
 
+	_ = clientConn.SetWriteDeadline(time.Now().Add(tunnelHandshakeTimeout))
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
+	_ = clientConn.SetWriteDeadline(time.Time{})
 
 	var clientReader io.Reader = clientConn
 	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
@@ -516,13 +616,29 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(meshConn, clientReader)
-		_ = meshConn.Close()
+		if _, copyErr := io.Copy(meshConn, clientReader); copyErr != nil {
+			_ = meshConn.Close()
+			_ = clientConn.Close()
+			return
+		}
+		if cw, ok := meshConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = meshConn.Close()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(clientConn, meshReader)
-		_ = clientConn.Close()
+		if _, copyErr := io.Copy(clientConn, meshReader); copyErr != nil {
+			_ = clientConn.Close()
+			_ = meshConn.Close()
+			return
+		}
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = clientConn.Close()
+		}
 	}()
 	wg.Wait()
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/node"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
@@ -200,6 +201,7 @@ func (s *Server) newAgentMeshNode(store *node.Store, privKey crypto.PrivKey) (*n
 		BootstrapTokenPath:        strings.TrimSpace(s.BootstrapTokenPath),
 		TokenSource:               s.tokenSource(),
 		AllowInsecureControlPlane: s.AllowInsecure,
+		CACertPath:                strings.TrimSpace(s.CACertPath),
 		DisableFatalExit:          true,
 		OnStreamRefused:           s.onStreamRefused,
 		BiscuitTimeout:            s.biscuitTimeout,
@@ -378,6 +380,9 @@ func (s *Server) ensureCredential(ctx context.Context) (retErr error) {
 		return errors.New("meshnet: ControlPlaneURL is required when no saved credential exists")
 	}
 
+	if err := tlsconfig.ValidateCACertURL(strings.TrimSpace(s.CACertPath), s.cpURL); err != nil {
+		return err
+	}
 	if err := api.ValidateControlPlaneTransport(s.cpURL, s.AllowInsecure); err != nil {
 		return err
 	}
@@ -514,7 +519,7 @@ func (s *Server) ensureCredential(ctx context.Context) (retErr error) {
 func (s *Server) enrollWithSecret(ctx context.Context, kind joinSecretKind, secret string) error {
 	switch kind {
 	case joinSecretJWT:
-		return s.node.Enroll(ctx, s.cpURL, secret)
+		return s.node.EnrollWithRecovery(ctx, s.cpURL, secret)
 	case joinSecretBootstrap:
 		_, err := s.node.EnrollBootstrapCredential(ctx, s.cpURL, secret, false)
 		return err
@@ -554,7 +559,9 @@ func (s *Server) startRenewalLoop(ctx context.Context, n *node.AgentMeshNode, st
 	if maxBackoff < initBackoff {
 		maxBackoff = max(5*time.Minute, initBackoff)
 	}
+	s.renewalWG.Add(1)
 	go func() {
+		defer s.renewalWG.Done()
 		var failureBackoff time.Duration
 		for {
 			renewAfter := nextRenewalDelay(time.Now(), credentialExpireTimeFromStore(store), failureBackoff, initBackoff)
@@ -566,6 +573,9 @@ func (s *Server) startRenewalLoop(ctx context.Context, n *node.AgentMeshNode, st
 				return
 			case <-timer.C:
 				refreshErr := n.RefreshEnrollment(ctx)
+				if ctx.Err() != nil {
+					return
+				}
 				if refreshErr == nil {
 					if syncErr := s.syncStateDir(store); syncErr != nil {
 						s.log().Warn("failed to sync renewed credential to state directory",
@@ -579,6 +589,9 @@ func (s *Server) startRenewalLoop(ctx context.Context, n *node.AgentMeshNode, st
 				}
 
 				renewErr := s.fallbackReEnroll(ctx, n, store, cpURL)
+				if ctx.Err() != nil {
+					return
+				}
 				if renewErr == nil {
 					if syncErr := s.syncStateDir(store); syncErr != nil {
 						s.log().Warn("failed to sync re-enrolled credential to state directory",

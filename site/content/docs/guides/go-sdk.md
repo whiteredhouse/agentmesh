@@ -18,7 +18,7 @@ Unix socket for progressive-discovery MCP and zero-secret `/v1` inference.
 | Integration | Best fit | Directory announcement |
 | :--- | :--- | :--- |
 | **`sdk/meshnet` (Go)** | Single-binary Go agents, CLIs, and orchestrators | Announces `a2a://<name>` (plus optional external HTTP ingress) to the router directory unless `NoAnnounce: true`, and answers `system://mesh.catalog` |
-| **[Native SDKs](../native-sdks/) (`sdk/js`, `sdk/python`)** | Node.js, browser, and Python agents | Answers `a2a://<name>` by Peer ID without publishing directory records |
+| **[Native SDKs](../native-sdks/) (`sdk/js`, `sdk/python`)** | Node.js, browser, and Python agents | None: a client only, it publishes nothing and accepts no calls |
 | **`agentmesh-node` sidecar** | Language-agnostic sidecar/gateway wrapping unmodified servers (`mcp://`, `inference://`, `a2a://`), `egress://` `CloudTokenExchanger`, and Envoy / `agentgateway` PEPs | Publishes configured services from `agentmesh-node.yaml` |
 
 Both runnable programs on this page live in
@@ -424,10 +424,11 @@ rule := &api.TaskAuthorizationRule{
 sealedToken, exp, err := srv.AttenuateToken(rule, 5*time.Minute, true)
 ```
 
-Every Agent Mesh PEP (`agentmesh-router`, `agentmesh-node`, `sdk/meshnet`,
-`sdk/js`, and `sdk/python`) enforces the strict intersection of Block 0 Datalog
-RBAC and every appended `TaskAuthorizationRule`. With `seal == true`, the
-recipient cannot append further blocks.
+Every Agent Mesh Go PEP (`agentmesh-router`, `agentmesh-node`, and `sdk/meshnet`)
+enforces the strict intersection of Block 0 Datalog RBAC and every appended
+`TaskAuthorizationRule`. With `seal == true`, the recipient cannot append
+further blocks (`sdk/js` and `sdk/python` attenuate and seal outbound Biscuits
+in memory as clients and authorize no inbound requests).
 
 ## 5. Local MCP and zero-secret `/v1` inference for subprocesses
 
@@ -462,7 +463,7 @@ exported state directory directly to a Go binary built on `sdk/meshnet` (with no
 join token needed at runtime):
 
 ```bash
-agentmesh-node join --hub https://bananas.sam-mesh.dev
+agentmesh-node join https://bananas.sam-mesh.dev
 agentmesh-node state export ~/.config/my-agent/agentmesh
 AGENTMESH_STATE_DIR=~/.config/my-agent/agentmesh go run ./sdk/meshnet/examples/agent
 ```

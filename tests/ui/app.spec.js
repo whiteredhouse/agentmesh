@@ -141,6 +141,8 @@ test('a local agent pairs with the node through the relay, and only its signed c
   const why = stack.missing({ app: true });
   test.skip(why !== '', why);
   const stops = [];
+  // Every relay of this test. A relay says on stderr which mode and port it took, and a failure prints that.
+  const relays = [];
   const configHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmesh-relay-keys-'));
   stops.push(() => fs.rmSync(configHome, { recursive: true, force: true }));
   try {
@@ -150,6 +152,11 @@ test('a local agent pairs with the node through the relay, and only its signed c
     await stack.assertRelayPortFree();
     let relay;
     stops.push(() => relay?.stop());
+    const startRelay = async (label, options) => {
+      const started = await stack.startAgentRelay(origin, options);
+      relays.push({ label, started });
+      return started;
+    };
     const tools = async () => (await relay.client.listTools()).tools.map((tool) => tool.name);
     const callRaw = (name, args) => relay.client.callTool({ name, arguments: args });
     const call = async (name, args) => {
@@ -172,7 +179,7 @@ test('a local agent pairs with the node through the relay, and only its signed c
     const install = await page.locator('#agent-install').textContent();
     execFileSync('sh', ['-c', install], { env: { ...process.env, HOME: configHome }, stdio: 'pipe' });
     const cli = path.join(configHome, '.local', 'share', 'agentmesh', 'webapp-relay', 'relay.mjs');
-    relay = await stack.startAgentRelay(origin, { agentName: 'Claude Code', configHome, cli });
+    relay = await startRelay('first', { agentName: 'Claude Code', configHome, cli });
     await page.locator('#copy-agent-prompt').click();
     const prompt = await page.evaluate(() => navigator.clipboard.readText());
     const token = /with the token ([0-9a-f]{32})\./.exec(prompt)?.[1];
@@ -180,6 +187,8 @@ test('a local agent pairs with the node through the relay, and only its signed c
     expect(prompt).toContain(install);
 
     await expect.poll(tools, { timeout: 20_000, message: 'the relay lists the page tools' }).toEqual(expect.arrayContaining(['pair_agent', 'get_mesh_info']));
+    const annotations = Object.fromEntries((await relay.client.listTools()).tools.map((tool) => [tool.name, tool.annotations]));
+    expect(annotations.find_remote_tools.readOnlyHint).toBe(true);
     expect((await callRaw('get_mesh_info', {})).content[0].text).toContain('not paired yet');
     expect((await callRaw('pair_agent', { token: '0'.repeat(32) })).content[0].text).toContain('token is wrong, expired or already used');
     expect((await callRaw('pair_agent', { token })).content[0].text).toContain('Paired with the Agent Mesh page as "Claude Code"');
@@ -205,19 +214,27 @@ test('a local agent pairs with the node through the relay, and only its signed c
 
     // A restarted agent stays paired, and the open page finds its relay again without a reload.
     await relay.stop();
-    relay = await stack.startAgentRelay(origin, { agentName: 'Claude Code', configHome, cli });
+    relay = await startRelay('restarted', { agentName: 'Claude Code', configHome, cli });
     await expect.poll(tools, { timeout: 15_000, message: 'the page reconnects to the restarted relay' }).toContain('get_mesh_info');
     expect((await call('get_mesh_info', {})).peer_id).toBe(await nodeId(page));
+
+    // Another program starts the upstream relay, with no pairing. The agent's relay holds the port, so this one
+    // joins it. It starts before the reload, because a relay that joins learns the tools for certain only from the
+    // update that the other relay sends when the page's tools change: it can lose the list that it asks for at
+    // its own start (sdk/js/webapp/relay-join.ts).
+    const plain = await startRelay('plain', { plain: true });
+    stops.push(() => plain.stop());
+    const plainTools = async () => (await plain.client.listTools()).tools.map((tool) => tool.name);
+    await expect.poll(() => plain.output, { timeout: 5_000, message: 'the plain relay joins the relay that holds the port' }).toContain('client mode');
+
     // A reloaded page stays paired too.
     await page.reload();
     await page.getByRole('button', { name: 'Config' }).click();
     await expect.poll(tools, { timeout: 20_000, message: 'the reloaded page offers its tools again' }).toContain('get_mesh_info');
     expect((await call('get_mesh_info', {})).peer_id).toBe(await nodeId(page));
 
-    // A program with the unpaired upstream relay reaches the page, but its calls are refused.
-    const plain = await stack.startAgentRelay(origin, { plain: true });
-    stops.push(() => plain.stop());
-    const plainTools = async () => (await plain.client.listTools()).tools.map((tool) => tool.name);
+    // The program with no pairing reaches the page through the agent's relay, but its calls are refused:
+    // the agent's relay signs its own calls only.
     await expect.poll(plainTools, { timeout: 20_000, message: 'the plain relay lists the page tools' }).toContain('get_mesh_info');
     expect((await plain.client.callTool({ name: 'get_mesh_info', arguments: {} })).content[0].text).toContain('accepts calls only from a paired agent');
 
@@ -229,10 +246,65 @@ test('a local agent pairs with the node through the relay, and only its signed c
     await expect.poll(tools, { timeout: 10_000, message: 'disconnecting withdraws the tools' }).not.toContain('get_mesh_info');
     await expect(page.locator('#agent-line')).toBeHidden();
     await noViolations(page);
+  } catch (err) {
+    for (const { label, started } of relays) {
+      console.log(`-- stderr of the ${label} relay --\n${started.output}`);
+    }
+    throw err;
   } finally {
     for (const stop of stops.reverse()) {
       await stop();
     }
+  }
+});
+
+test('a browser with its own WebMCP calls the tools without a relay or pairing', async ({ browser }) => {
+  const why = stack.missing({ app: true });
+  test.skip(why !== '', why);
+  const samOne = await stack.startSamOne();
+  const context = await browser.newContext();
+  try {
+    // A native document.modelContext, as Codex's browser has, that records the tools the page registers.
+    await context.addInitScript(() => {
+      const tools = new Map();
+      window.__nativeTools = tools;
+      Object.defineProperty(Document.prototype, 'modelContext', { configurable: true, get: () => ({
+        registerTool(tool, { signal }) {
+          tools.set(tool.name, tool);
+          signal.addEventListener('abort', () => tools.delete(tool.name), { once: true });
+        },
+      }) });
+      // What a relay-era Connect a local agent and one pairing left behind.
+      if (localStorage.getItem('agentmesh-app.prefs') === null) {
+        localStorage.setItem('agentmesh-app.prefs', JSON.stringify({ agent: true }));
+        localStorage.setItem('agentmesh-app.agents', JSON.stringify([{ key_id: 'k1', name: 'Claude Code', key: 'AAAA', paired_time: '2026-11-23T00:00:00Z' }]));
+      }
+    });
+    const page = await context.newPage();
+    await watchCSP(page);
+    await page.goto(linkTo(samOne));
+    await joinFromDialog(page, samOne.joinToken);
+    await page.getByRole('button', { name: 'Config' }).click();
+    await expect(page.locator('#agent-heading')).toHaveText('Browser agent');
+    const names = () => page.evaluate(() => [...window.__nativeTools.keys()].sort());
+    expect(await names(), 'the yes given to paired agents offers nothing to the browser agent').toEqual([]);
+    await page.getByRole('button', { name: "Offer tools to this browser's agent" }).click();
+    await expect(page.locator('#agent-status')).toHaveText("Waiting for a call from this browser's agent.");
+    await expect(page.locator('#agent-setup')).toBeHidden();
+    await expect(page.locator('#agent-paired'), 'relay-paired agents do not connect here').toBeHidden();
+
+    await expect.poll(names, { message: 'the page registers the mesh tools, and no pair tool' }).toEqual(['call_remote_tool', 'describe_remote_tool', 'discover_remote_services', 'find_remote_tools', 'get_mesh_info']);
+    expect(await page.evaluate(() => document.querySelector('script[src*="webmcp-relay"]'))).toBeNull();
+    const result = await page.evaluate(() => window.__nativeTools.get('get_mesh_info').execute({}));
+    expect(result.isError, result.content[0].text).toBeFalsy();
+    expect(JSON.parse(result.content[0].text).peer_id).toBe(await nodeId(page));
+    await expect(page.locator('#agent-status')).toContainText('Browser agent: last call get_mesh_info at');
+
+    await page.getByRole('button', { name: "Stop offering tools to this browser's agent" }).click();
+    await expect.poll(names, { message: 'stopping withdraws the tools' }).toEqual([]);
+  } finally {
+    await context.close();
+    await samOne.stop();
   }
 });
 
@@ -437,6 +509,9 @@ test('Sign in shows only when the provider answers the page with its own issuer,
     await page.unroute(`${samOne.localUrl}/register`);
     await expect(page.locator('#welcome-reset')).toBeVisible({ timeout: 5_000 });
     await expect(page.locator('#server-input')).not.toBeEditable();
+    await expect(page.locator('#server-locked'), 'the locked address says how to unlock it').toBeVisible();
+    await expect(page.locator('#server-input')).toHaveAttribute('aria-describedby', 'server-locked');
+    await expect(page.locator('#server-locked')).toHaveText('This device belongs to this mesh. Reset device identity to join another mesh.');
     await page.locator('#join-dialog').getByRole('button', { name: 'Join' }).click();
     await expect(page.locator('#status-text')).toHaveText(`Enrollment failed: This device belongs to the mesh at ${new URL(samOne.localUrl).host}. Reset device identity to join another mesh.`, { timeout: 10_000 });
     await pasteCode(page, 'mesh://enroll?server=https%3A%2F%2Fother.example.com&token=mesh_dev_x');
@@ -536,6 +611,7 @@ test('a banned browser keeps a way to reset its identity, whatever it tries firs
     await page.reload();
     await expect(page.locator('#welcome-title')).toHaveText('Rejoin the mesh', { timeout: 30_000 });
     await expect(page.locator('#rejoin-unenroll')).toBeVisible();
+    await expect(page.locator('#server-locked'), 'the rejoin view names its own way out').toBeHidden();
     // The token the page asks for cannot help a banned key, and the reset stays in reach.
     await pasteCode(page, samOne.joinToken);
     await page.locator('#join-dialog').getByRole('button', { name: 'Join' }).click();
@@ -547,6 +623,8 @@ test('a banned browser keeps a way to reset its identity, whatever it tries firs
     await page.locator('#welcome-reset').click();
     await expect(page.locator('#status')).toContainText('Device identity reset.');
     await expect(page.locator('#welcome-reset')).toBeHidden();
+    await expect(page.locator('#server-locked')).toBeHidden();
+    await expect(page.locator('#server-input')).toBeEditable();
     await pasteCode(page, samOne.joinToken);
     await joinFromDialog(page, samOne.joinToken);
     expect(await nodeId(page)).not.toBe(peer);

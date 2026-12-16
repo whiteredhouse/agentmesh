@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/ratelimit"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
@@ -356,6 +358,64 @@ func TestLabelGateTellsUnreachableFromDenied(t *testing.T) {
 	}
 	if text, status := labelGateStatus(err, "denied"); status != http.StatusForbidden || text != "denied" {
 		t.Errorf("denied: got %d %q, want 403 denied", status, text)
+	}
+}
+
+// The 403 names what the provider's credential failed, not what the caller
+// sent: a caller that asked for labels and reached a peer whose credential
+// is expired is told the peer is not enrolled, not that it lacks the labels.
+func TestLabelGateDenialNamesTheFailedCheck(t *testing.T) {
+	cpPub, cpPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := peer.ID("provider-peer-id")
+	mint := func(key ed25519.PrivateKey, expiry time.Time) []byte {
+		t.Helper()
+		b, err := identity.MintBootstrapBiscuitToken(key, provider, api.RoleNode, expiry, nil, map[string]string{"region": "eu"})
+		if err != nil {
+			t.Fatalf("mint: %v", err)
+		}
+		return b
+	}
+	valid := mint(cpPriv, time.Now().Add(time.Hour))
+	required := map[string]string{"region": "eu"}
+	floor := map[string]string{"jurisdiction": "eu"}
+
+	tests := []struct {
+		name     string
+		biscuit  []byte
+		required map[string]string
+		floor    map[string]string
+		service  string
+		want     string
+	}{
+		{"expired credential, labels required", mint(cpPriv, time.Now().Add(-time.Hour)), required, nil, "", "Forbidden: destination is not an enrolled peer"},
+		{"untrusted signer, labels required", mint(otherPriv, time.Now().Add(time.Hour)), required, nil, "", "Forbidden: destination is not an enrolled peer"},
+		{"no credential, floor set", nil, nil, floor, "", "Forbidden: destination is not an enrolled peer"},
+		{"required label not attested", valid, map[string]string{"region": "na"}, nil, "", "Required labels not attested by provider"},
+		{"floor not attested", valid, nil, floor, "", "Forbidden: provider does not attest the egress floor"},
+		{"service not granted, labels required", valid, required, nil, "mcp://calc", "Forbidden: provider is not granted mcp://calc"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := &AgentMeshNode{
+				trustedKeys:    []TrustedKey{{Key: cpPub, ReceivedAt: time.Now()}},
+				BiscuitTimeout: 500 * time.Millisecond,
+				nodeConfig:     &NodeConfigComplete{EgressRequireLabels: tt.floor},
+			}
+			err := node.checkProvider(tt.biscuit, provider, tt.required, tt.service)
+			if err == nil {
+				t.Fatal("checkProvider = nil, want a refusal")
+			}
+			if got := labelGateDenial(err, tt.required, node.egressFloor(), tt.service); got != tt.want {
+				t.Errorf("labelGateDenial(%v) = %q, want %q", err, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -746,5 +806,183 @@ func TestProviderCheckDuringAPolicyChangeIsDecidedAgain(t *testing.T) {
 	checks = 0
 	if err := verify("mcp://unknown"); !errors.Is(err, ErrProviderNotGranted) || checks != 1 {
 		t.Fatalf("refusal under unchanged rules = %v after %d checks", err, checks)
+	}
+}
+
+func TestVerifyProviderRejectsRevokedBiscuitAndPurgesCache(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	provider, cleanupProvider := startBareNode(t, ctx)
+	defer cleanupProvider()
+	caller, cleanupCaller := startBareNode(t, ctx)
+	defer cleanupCaller()
+	enrollUnderRoot(t, provider, caller)
+
+	provider.Host.SetStreamHandler(api.AuthProtocolID, provider.HandleAuthHandshake)
+	if err := caller.Host.Connect(ctx, peer.AddrInfo{ID: provider.Host.ID(), Addrs: provider.Host.Addrs()}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// Positive control: provider passes and is cached in peerLabelGate.
+	if err := caller.VerifyProvider(ctx, provider.Host.ID(), nil, ""); err != nil {
+		t.Fatalf("initial VerifyProvider failed: %v", err)
+	}
+
+	// Revoke the provider's Biscuit on caller: cache must be purged and checkProvider must reject.
+	if _, err := caller.RevokeBiscuitToken(provider.GetIdentity(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("RevokeBiscuitToken: %v", err)
+	}
+	err := caller.VerifyProvider(ctx, provider.Host.ID(), nil, "")
+	if err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("VerifyProvider after revoking provider biscuit = %v, want revoked error", err)
+	}
+}
+
+func TestEffectiveEgressFloorEnforcesCPAndMDMAndFailsClosedOnConflict(t *testing.T) {
+	cpPub, cpPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerPeer := peer.ID("provider-floor-peer")
+	mintWithLabels := func(labels map[string]string) []byte {
+		tok, err := identity.MintBootstrapBiscuitToken(cpPriv, providerPeer, api.RoleNode, time.Now().Add(time.Hour), nil, labels)
+		if err != nil {
+			t.Fatalf("mint: %v", err)
+		}
+		return tok
+	}
+
+	node := &AgentMeshNode{
+		trustedKeys:    []TrustedKey{{Key: cpPub, ReceivedAt: time.Now()}},
+		BiscuitTimeout: 500 * time.Millisecond,
+	}
+
+	euOnly := mintWithLabels(map[string]string{"residency": "eu"})
+	euProd := mintWithLabels(map[string]string{"residency": "eu", "tier": "prod"})
+	usProd := mintWithLabels(map[string]string{"residency": "us", "tier": "prod"})
+
+	// 1. Control-plane mandatory_egress_floor enforced without local egress.require_labels.
+	node.gatewayPolicy = &api.GatewayPolicy{
+		MandatoryEgressFloor: map[string]string{"residency": "eu"},
+	}
+	if err := node.checkPeerLabels(usProd, providerPeer, nil); !errors.Is(err, ErrLabelsNotSatisfied) {
+		t.Fatalf("CP floor check(usProd) = %v, want ErrLabelsNotSatisfied", err)
+	}
+	if err := node.checkPeerLabels(euOnly, providerPeer, nil); err != nil {
+		t.Fatalf("CP floor check(euOnly) = %v, want nil", err)
+	}
+
+	// 2. OS/MDM mandatory_egress_floor conjoins with CP floor and is defensively cloned.
+	mdmFloor := map[string]string{"tier": "prod"}
+	node.SetManagedPolicy(&api.ManagedPolicy{
+		MandatoryEgressFloor: mdmFloor,
+	})
+	mdmFloor["tier"] = "mutated"
+	if got := node.ManagedPolicy(); got == nil || got.MandatoryEgressFloor["tier"] != "prod" {
+		t.Fatalf("ManagedPolicy() = %+v, want defensive copy with tier=prod", got)
+	} else {
+		got.MandatoryEgressFloor["tier"] = "caller-mutated"
+	}
+	if err := node.checkPeerLabels(euOnly, providerPeer, nil); !errors.Is(err, ErrLabelsNotSatisfied) {
+		t.Fatalf("CP+MDM floor check(euOnly) = %v, want ErrLabelsNotSatisfied", err)
+	}
+	if err := node.checkPeerLabels(euProd, providerPeer, nil); err != nil {
+		t.Fatalf("CP+MDM floor check(euProd) = %v, want nil", err)
+	}
+
+	// 3. Conflicting local egress.require_labels vs org mandatory_egress_floor fails closed.
+	node.nodeConfig = &NodeConfigComplete{
+		EgressRequireLabels: map[string]string{"residency": "us"},
+	}
+	if err := node.checkPeerLabels(euProd, providerPeer, nil); !errors.Is(err, ErrLabelsNotSatisfied) {
+		t.Fatalf("conflicting floor check(euProd) = %v, want ErrLabelsNotSatisfied", err)
+	}
+	if err := node.checkPeerLabels(usProd, providerPeer, nil); !errors.Is(err, ErrLabelsNotSatisfied) {
+		t.Fatalf("conflicting floor check(usProd) = %v, want ErrLabelsNotSatisfied", err)
+	}
+}
+
+func TestFilterDiscoveredProvidersByLabels_OrderDedupAndInvalid(t *testing.T) {
+	newPeerID := func() peer.ID {
+		t.Helper()
+		_, pub, err := crypto.GenerateEd25519Key(nil)
+		if err != nil {
+			t.Fatalf("GenerateEd25519Key: %v", err)
+		}
+		pid, err := peer.IDFromPublicKey(pub)
+		if err != nil {
+			t.Fatalf("IDFromPublicKey: %v", err)
+		}
+		return pid
+	}
+
+	p1 := newPeerID()
+	p2 := newPeerID()
+	p3 := newPeerID()
+
+	cache, err := lru.New[string, time.Time](16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor := map[string]string{"residency": "eu"}
+	required := map[string]string{"tier": "prod"}
+	cache.Add(labelGateKey(p1, required, floor)+"=svc=", time.Now().Add(time.Minute))
+	cache.Add(labelGateKey(p3, required, floor)+"=svc=", time.Now().Add(time.Minute))
+
+	node := &AgentMeshNode{
+		BiscuitTimeout: 500 * time.Millisecond,
+		nodeConfig:     &NodeConfigComplete{EgressRequireLabels: floor},
+		peerLabelGate:  cache,
+	}
+
+	in := []*api.DiscoveredProvider{
+		nil,
+		{PeerId: "not-a-valid-peer-id", SrvName: "bad-peer"},
+		{PeerId: p1.String(), SrvName: "svc-a"},
+		{PeerId: p2.String(), SrvName: "svc-b"},
+		{PeerId: p3.String(), SrvName: "svc-c"},
+		{PeerId: p1.String(), SrvName: "svc-d"},
+	}
+
+	got := node.filterDiscoveredProvidersByLabels(context.Background(), in, required)
+	want := []string{"svc-a", "svc-c", "svc-d"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d providers (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i, w := range want {
+		if got[i].GetSrvName() != w {
+			t.Fatalf("got[%d].SrvName = %q, want %q", i, got[i].GetSrvName(), w)
+		}
+	}
+}
+
+// A managed policy change, like a mesh policy change, decides a provider
+// check that was running under the previous policy again: the egress floor
+// it installs is part of what the provider must attest.
+func TestManagedPolicyChangeDecidesARunningCheckAgain(t *testing.T) {
+	node := &AgentMeshNode{BiscuitTimeout: 500 * time.Millisecond, nodeConfig: &NodeConfigComplete{}}
+	cache, err := lru.New[string, time.Time](8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.peerLabelGate = cache
+	if !node.rememberProvider("approved", node.peerLabelGateGen.Load()) {
+		t.Fatal("a check under the current policy was refused")
+	}
+
+	stale := node.peerLabelGateGen.Load()
+	node.SetManagedPolicy(&api.ManagedPolicy{MandatoryEgressFloor: map[string]string{"region": "eu"}})
+	if _, ok := cache.Get("approved"); ok {
+		t.Fatal("a verdict reached under the previous managed policy outlived it")
+	}
+	if node.rememberProvider("late", stale) {
+		t.Fatal("a check under the previous managed policy stood after the change")
+	}
+	if node.policyUnchanged(stale) {
+		t.Fatal("a refusal under the previous managed policy would stand after the change")
+	}
+	if !node.rememberProvider("fresh", node.peerLabelGateGen.Load()) {
+		t.Fatal("a check under the current policy was refused")
 	}
 }

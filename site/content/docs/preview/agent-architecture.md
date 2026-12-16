@@ -126,9 +126,11 @@ must contain:
 - **0 Datalog checks**
 - **Exactly 1 fact:** `tar_block("<base64url-encoded api.TaskAuthorizationRule>")`
 
-All three verifiers (Go, TypeScript, and Python) enforce this structure before
-building the Datalog authorizer, decode the `TaskAuthorizationRule` chain in a
-single pass, and evaluate the rules directly in host code.
+The Go verifier enforces this structure before building the Datalog
+authorizer, decodes the `TaskAuthorizationRule` chain in a single pass, and
+evaluates the rules directly in host code. The TypeScript and Python SDKs
+enforce the same structure on every credential a peer presents and evaluate no
+rules: they serve no requests.
 
 ### Positive allow-lists and intersection semantics
 
@@ -161,11 +163,13 @@ interfaces:
 1. **Envoy `ext_authz` (on the local API listeners):** evaluates standing
    policy and `tar_block` chains on incoming `CheckRequest` calls. The caller
    presents a Biscuit, or a platform JWT that `agentmesh-node` exchanges at the
-   control plane into a delegated Biscuit. On `OK` it returns `X-Mesh-Biscuit`,
-   `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Task-Id` and, for `egress://`
-   targets with a credential broker, the brokered `Authorization` header. The
-   node returns that header only to a gateway that reaches it over the Unix
-   socket or with a verified client certificate. The MCP tool name is in the
+   control plane into a delegated Biscuit. On `OK` it returns `X-Mesh-Principal`,
+   `X-Mesh-Roles`, `X-Mesh-Task-Id`, and either `X-Mesh-Biscuit` or, for
+   `egress://` targets with a credential broker, the brokered upstream
+   `Authorization` header (omitting `X-Mesh-Biscuit` so internal mesh
+   credentials never leak upstream). The node returns that header only to a
+   gateway that reaches it over an unwrapped Unix socket or with a verified
+   client certificate. The MCP tool name is in the
    request body, so `ext_authz` enforces `operation.allowed_tools` only when
    its filter sends the body (`with_request_body`); without it, the node
    refuses a `POST` to an MCP service from a credential that has

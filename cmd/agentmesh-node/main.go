@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -33,6 +34,7 @@ import (
 	"github.com/google/agentmesh/internal/node"
 	"github.com/google/agentmesh/internal/pprofserver"
 	"github.com/google/agentmesh/internal/secrets"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/google/agentmesh/internal/version"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -80,6 +82,7 @@ var (
 	headlessFlag                 bool
 	authModeFlag                 string
 	insecureControlPlaneFlag     bool
+	caCertFlag                   string
 	daemonizeFlag                bool
 	resetAllFlag                 bool
 	assumeYesFlag                bool
@@ -121,7 +124,7 @@ var logger = golog.Logger("agentmesh-node-cli")
 // via /proc/<pid>/cmdline, shell history, and pod specs.
 func resolveSecretFlag(name, value, path string) string {
 	if value != "" {
-		logger.Warnf("--%s passes a secret on the command line; prefer --%s-path", name, name)
+		logger.Warnw("Secret passed on the command line; prefer the -path flag", "flag", "--"+name, "use_instead", "--"+name+"-path")
 	}
 	secret, err := secrets.Resolve(name, value, path)
 	if err != nil {
@@ -238,7 +241,7 @@ func parseRouterAddrs(addrs []string) []multiaddr.Multiaddr {
 	for _, s := range addrs {
 		ma, err := multiaddr.NewMultiaddr(s)
 		if err != nil {
-			logger.Warnf("Ignoring stored router address %q: %v", s, err)
+			logger.Warnw("Ignoring stored router address", "address", s, "error", err)
 			continue
 		}
 		out = append(out, ma)
@@ -248,15 +251,32 @@ func parseRouterAddrs(addrs []string) []multiaddr.Multiaddr {
 
 // interactiveJoin discovers a control plane's OIDC settings and completes an
 // interactive browser/device-code login against it. Shared by "join" and
-// "run --join"; targetControlPlane must already be a normalized URL. store is
-// used to persist the OIDC refresh token when --offline-access is set.
-func interactiveJoin(ctx context.Context, store *node.Store, targetControlPlane string) (string, *api.ControlPlaneInfoResponse, error) {
-	dummyNode := &node.AgentMeshNode{Store: store}
+// "run --join"; targetControlPlane must already be a normalized URL. When store
+// is nil and --offline-access is requested, a temporary store captures the
+// refresh token so daemon-assisted join can pass it to the running daemon.
+func interactiveJoin(ctx context.Context, store *node.Store, targetControlPlane string) (string, *api.ControlPlaneInfoResponse, string, error) {
+	loginStore := store
+	var tmpStore *node.Store
+	if loginStore == nil && offlineAccessFlag {
+		tmpDir, mkErr := os.MkdirTemp("", "agentmesh-join-*")
+		if mkErr != nil {
+			return "", nil, "", fmt.Errorf("creating temporary login store: %w", mkErr)
+		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		var openErr error
+		tmpStore, openErr = node.NewStore(tmpDir)
+		if openErr != nil {
+			return "", nil, "", fmt.Errorf("opening temporary login store: %w", openErr)
+		}
+		defer func() { _ = tmpStore.Close() }()
+		loginStore = tmpStore
+	}
+	dummyNode := &node.AgentMeshNode{Store: loginStore}
 
 	fmt.Printf("Discovering control plane info from %s...\n", targetControlPlane)
 	info, err := node.FetchControlPlaneInfo(ctx, targetControlPlane)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to discover control plane info: %w", err)
+		return "", nil, "", fmt.Errorf("failed to discover control plane info: %w", err)
 	}
 
 	fmt.Printf("OIDC Issuer discovered: %s\n", info.OidcIssuer)
@@ -265,7 +285,7 @@ func interactiveJoin(ctx context.Context, store *node.Store, targetControlPlane 
 	logger.Info("Discovering OIDC endpoints...")
 	endpoints, err := dummyNode.DiscoverEndpointsWithDevice(ctx, info.OidcIssuer)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to discover OIDC endpoints: %w", err)
+		return "", nil, "", fmt.Errorf("failed to discover OIDC endpoints: %w", err)
 	}
 	deviceAuthURL := endpoints.DeviceAuthURL
 	if deviceAuthURLFlag != "" {
@@ -274,14 +294,18 @@ func interactiveJoin(ctx context.Context, store *node.Store, targetControlPlane 
 
 	mode, err := node.ParseAuthMode(authModeFlag)
 	if err != nil {
-		return "", nil, fmt.Errorf("invalid --auth-mode: %w", err)
+		return "", nil, "", fmt.Errorf("invalid --auth-mode: %w", err)
 	}
 
 	jwtStr, err := dummyNode.InteractiveLoginWithMode(ctx, endpoints.AuthURL, endpoints.TokenURL, deviceAuthURL, info.ClientId, info.Audience, offlineAccessFlag, headlessFlag, mode)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to get token: %w", err)
+		return "", nil, "", fmt.Errorf("failed to get token: %w", err)
 	}
-	return jwtStr, info, nil
+	var refreshTok string
+	if loginStore != nil {
+		refreshTok, _ = loginStore.LoadRefreshToken()
+	}
+	return jwtStr, info, refreshTok, nil
 }
 
 func main() {
@@ -291,10 +315,17 @@ func main() {
 		Version: version.String(),
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			node.SetAllowInsecureControlPlane(insecureControlPlaneFlag)
+			if err := node.SetCACertPath(caCertFlag); err != nil {
+				return err
+			}
 			// The stored URL is checked at request time by the same policy;
 			// this only turns a flag-supplied URL into an immediate error.
 			if controlPlaneAddr != "" {
-				return api.ValidateControlPlaneTransport(normalizeControlPlaneURL(controlPlaneAddr), insecureControlPlaneFlag)
+				normalized := normalizeControlPlaneURL(controlPlaneAddr)
+				if err := tlsconfig.ValidateCACertURL(caCertFlag, normalized); err != nil {
+					return err
+				}
+				return api.ValidateControlPlaneTransport(normalized, insecureControlPlaneFlag)
 			}
 			return nil
 		},
@@ -328,13 +359,43 @@ func main() {
 				logger.Fatalf("Failed to open store: %v", err)
 			}
 
+			if err := node.EnableChildSubreaper(); err != nil {
+				logger.Warnw("Unable to enable Linux child subreaper", "error", err.Error())
+			}
+
 			nodeConfig, err := node.LoadNodeConfig(configFile)
 			if err != nil {
 				logger.Fatalf("Failed to load node config: %v", err)
 			}
+			managedPolicy, err := node.LoadManagedPolicy(node.DefaultManagedPolicyPath)
+			if err != nil {
+				logger.Fatalf("Failed to load managed policy %s: %v", node.DefaultManagedPolicyPath, err)
+			}
+			storedCP, _ := store.LoadControlPlaneURL()
+			if controlPlaneAddr != "" {
+				if err := checkManagedControlPlane(managedPolicy, controlPlaneAddr); err != nil {
+					logger.Fatalf("%v", err)
+				}
+			}
+			if storedCP != "" {
+				if err := checkManagedControlPlane(managedPolicy, storedCP); err != nil {
+					logger.Fatalf("Stored mesh enrollment conflicts with OS managed policy: %v", err)
+				}
+			}
+			if controlPlaneAddr == "" && storedCP == "" && managedPolicy != nil && strings.TrimSpace(managedPolicy.ControlPlaneURL) != "" {
+				controlPlaneAddr = normalizeControlPlaneURL(managedPolicy.ControlPlaneURL)
+			}
+			if gatewayModeFlag != "" {
+				parsedMode, mErr := api.ParseGatewayMode(gatewayModeFlag)
+				if mErr != nil {
+					logger.Fatalf("Invalid --mode %q: %v", gatewayModeFlag, mErr)
+				}
+				nodeConfig.Gateway.Mode = api.GatewayModeString(parsedMode)
+			}
+			wantLocalGateway := gatewayFlag || gatewayModeFlag != "" || nodeConfig.Gateway.Enabled || nodeConfig.Gateway.Mode != "" || len(nodeConfig.Gateway.Providers) > 0
 			defer func() {
 				if err := store.Close(); err != nil {
-					logger.Errorf("closing store: %v", err)
+					logger.Errorw("Failed to close store", "error", err)
 				}
 			}()
 
@@ -345,7 +406,7 @@ func main() {
 			// control plane knows now before it starts (SyncControlPlane).
 			storedPubKey, storedAddrs, err := store.LoadMeshConfig()
 			if err != nil {
-				logger.Warnf("Failed to load stored mesh config: %v", err)
+				logger.Warnw("Failed to load stored mesh config", "error", err)
 			}
 			if len(storedPubKey) > 0 {
 				controlPlanePubKey = storedPubKey
@@ -403,6 +464,9 @@ func main() {
 				case joinFallbackNoTTY:
 					logger.Warn("--join set but no interactive terminal available; falling back to out-of-band enrollment via the unauthenticated MCP sidecar")
 				case joinNeedsConfirmSwitch:
+					if err := checkManagedMeshSwitchAllowed(managedPolicy, stored, controlPlaneAddr); err != nil {
+						logger.Fatalf("%v", err)
+					}
 					fmt.Printf("This node is currently enrolled with %s. Switching to %s replaces its stored identity (keeping the same PeerID). Continue? [y/N]: ", stored, controlPlaneAddr)
 					reader := bufio.NewReader(os.Stdin)
 					resp, _ := reader.ReadString('\n')
@@ -421,7 +485,10 @@ func main() {
 						logger.Fatal("No control plane specified: pass --control-plane <url> for the mesh this node should join.")
 					}
 					targetControlPlane := normalizeControlPlaneURL(defaultControlPlane(store, controlPlaneAddr))
-					jwtStr, controlPlaneInfo, err = interactiveJoin(ctx, store, targetControlPlane)
+					if err := tlsconfig.ValidateCACertURL(caCertFlag, targetControlPlane); err != nil {
+						logger.Fatalf("Invalid --ca-cert configuration: %v", err)
+					}
+					jwtStr, controlPlaneInfo, _, err = interactiveJoin(ctx, store, targetControlPlane)
 					if err != nil {
 						logger.Fatalf("Failed to join: %v", err)
 					}
@@ -468,12 +535,167 @@ func main() {
 					DiscoveryConcurrency:     discoveryConcurrencyFlag,
 					BackendProbeTimeout:      backendProbeTimeoutFlag,
 					SecretsDir:               secretsDirFlag,
+					CACertPath:               caCertFlag,
+					ManagedPolicy:            managedPolicy,
 				}
 			}
 
+			attachMeshFromRequest := func(attachCtx context.Context, req *api.GatewayMeshAttachRequest) (*node.AgentMeshNode, error) {
+				priv := node.GetOrGenerateKey(store)
+
+				// Allow 1-click reconnect (e.g. from agentmesh-tray) using the already-stored
+				// mesh identity when neither a new JWT nor a bootstrap token is supplied.
+				if req.GetJwt() == "" && req.GetBootstrapToken() == "" {
+					storedID, idErr := store.LoadIdentity()
+					if idErr != nil || len(storedID) == 0 {
+						return nil, fmt.Errorf("no stored mesh identity; run 'agentmesh-node join <control-plane-url>' first")
+					}
+					cpPub, addrs, cfgErr := store.LoadMeshConfig()
+					if cfgErr != nil || len(cpPub) == 0 {
+						return nil, fmt.Errorf("stored mesh configuration is incomplete; run 'agentmesh-node join <control-plane-url>'")
+					}
+					attached, err := node.NewAgentMeshNode(buildRuntimeNodeOptions(priv, cpPub, parseRouterAddrs(addrs)))
+					if err != nil {
+						return nil, fmt.Errorf("initializing reconnected mesh node: %w", err)
+					}
+					if err := attached.SyncControlPlane(attachCtx); err != nil {
+						logger.Warnw("Control plane sync on reconnect failed (using stored config)", "error", err)
+					}
+					if err := attached.Start(attachCtx); err != nil {
+						return nil, fmt.Errorf("starting reconnected mesh node: %w", err)
+					}
+					if nodeConfig != nil && len(nodeConfig.Services) > 0 {
+						if err := attached.RegisterStaticServices(attachCtx, nodeConfig.Services); err != nil {
+							logger.Warnw("Failed to register static services on reconnect", "error", err)
+						}
+					}
+					attached.StartRenewalLoop(attachCtx, oidcIssuerFlag, clientIDFlag, clientSecretFlag, jwtPathFlag)
+					return attached, nil
+				}
+
+				targetCP := normalizeControlPlaneURL(req.GetControlPlaneUrl())
+				if targetCP == "" {
+					return nil, fmt.Errorf("control_plane_url is required")
+				}
+				if err := api.ValidateControlPlaneTransport(targetCP, insecureControlPlaneFlag); err != nil {
+					return nil, err
+				}
+				enrollCtx, enrollCancel := context.WithTimeout(attachCtx, 2*time.Minute)
+				enrollNode, err := node.NewAgentMeshNode(buildRuntimeNodeOptions(priv, nil, nil))
+				if err != nil {
+					enrollCancel()
+					return nil, fmt.Errorf("initializing enrollment node: %w", err)
+				}
+				if err := enrollNode.Start(enrollCtx); err != nil {
+					enrollCancel()
+					return nil, fmt.Errorf("starting enrollment node: %w", err)
+				}
+				if req.GetBootstrapToken() != "" {
+					err = enrollNode.EnrollBootstrap(enrollCtx, targetCP, req.GetBootstrapToken())
+				} else if req.GetJwt() != "" {
+					err = enrollNode.EnrollWithRecovery(enrollCtx, targetCP, req.GetJwt())
+				} else {
+					err = fmt.Errorf("either jwt or bootstrap_token is required")
+				}
+				_ = enrollNode.Teardown()
+				enrollCancel()
+				if err != nil {
+					return nil, fmt.Errorf("enrollment failed: %w", err)
+				}
+				if err := store.SaveControlPlaneURL(targetCP); err != nil {
+					logger.Warnw("Failed to persist control plane URL after attach", "error", err)
+				}
+				persistAttachOIDCSession(store, req.GetOidcSession())
+				cpPub, addrs, err := store.LoadMeshConfig()
+				if err != nil {
+					return nil, fmt.Errorf("loading mesh config after enrollment: %w", err)
+				}
+				attached, err := node.NewAgentMeshNode(buildRuntimeNodeOptions(priv, cpPub, parseRouterAddrs(addrs)))
+				if err != nil {
+					return nil, fmt.Errorf("initializing attached mesh node: %w", err)
+				}
+				if err := attached.SyncControlPlane(attachCtx); err != nil {
+					logger.Warnw("Control plane sync after attach failed (using enrollment config)", "error", err)
+				}
+				if err := attached.Start(attachCtx); err != nil {
+					return nil, fmt.Errorf("starting attached mesh node: %w", err)
+				}
+				if nodeConfig != nil && len(nodeConfig.Services) > 0 {
+					if err := attached.RegisterStaticServices(attachCtx, nodeConfig.Services); err != nil {
+						logger.Warnw("Failed to register static services on attach", "error", err)
+					}
+				}
+				attached.StartRenewalLoop(attachCtx, oidcIssuerFlag, clientIDFlag, clientSecretFlag, jwtPathFlag)
+				return attached, nil
+			}
+
 			if jwtStr == "" && bootstrapTokenFlag == "" {
-				token, _ := store.LoadIdentity()
+				token, idErr := store.LoadIdentity()
+				if idErr != nil && !errors.Is(idErr, node.ErrNoIdentity) {
+					logger.Warnw("Failed to load stored identity", "error", idErr)
+				}
 				if len(token) == 0 {
+					if wantLocalGateway {
+						dataDir := resolveDataDir()
+						if apiTokenFlag == "" && bindAddrFlag != "" && tlsCAFlag == "" {
+							_, tokPath, tokErr := ensureDaemonToken(dataDir)
+							if tokErr != nil {
+								logger.Fatalf("Failed to ensure gateway API token: %v", tokErr)
+							}
+							if tokPath != "" {
+								rawTok, rErr := os.ReadFile(tokPath) // #nosec G304 -- daemon token file inside dataDir
+								if rErr != nil {
+									logger.Fatalf("Failed to read gateway API token %s: %v", tokPath, rErr)
+								}
+								apiTokenFlag = strings.TrimSpace(string(rawTok))
+								if apiTokenFlag == "" {
+									logger.Fatalf("Gateway API token file %s is empty", tokPath)
+								}
+							}
+						}
+						rt, rtErr := node.NewGatewayRuntime(ctx, node.GatewayRuntimeOptions{
+							DataDir:       dataDir,
+							Store:         store,
+							NodeConfig:    nodeConfig,
+							ManagedPolicy: managedPolicy,
+							AttachFn:      attachMeshFromRequest,
+							UsePresets:    true,
+							ProbeOllama:   true,
+						})
+						if rtErr != nil {
+							logger.Fatalf("Failed to initialize local gateway runtime: %v", rtErr)
+						}
+						acpCtrl, acpErr := newACPController(rt)
+						if acpErr != nil {
+							_ = rt.Close(context.Background())
+							logger.Fatalf("Failed to initialize ACP supervisor controller: %v", acpErr)
+						}
+						rt.SetACPController(acpCtrl)
+						agentSrv, opSrv, srvErr := node.StartGatewaySidecarServer(rt, bindAddrFlag, resolveSocketPath(cmd), resolveOperatorSocketPath(cmd), apiTokenFlag, tlsCertFlag, tlsKeyFlag, tlsCAFlag)
+						if srvErr != nil {
+							_ = rt.Close(context.Background())
+							logger.Fatalf("Failed to start gateway server: %v", srvErr)
+						}
+						defer func() {
+							shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer shutdownCancel()
+							_ = agentSrv.Shutdown(shutdownCtx)
+							if opSrv != nil {
+								_ = opSrv.Shutdown(shutdownCtx)
+							}
+							_ = rt.Close(shutdownCtx)
+						}()
+						scheme := "http"
+						if rt.BoundTLS {
+							scheme = "https"
+						}
+						fmt.Printf("Agent Mesh Gateway Online (local-first).\nMode: %s\nEndpoint: %s://%s\nOperator Socket: %s\n",
+							api.GatewayModeString(rt.Gateway().Mode()), scheme, rt.BoundHTTPAddr, rt.BoundOperatorSocketPath)
+						<-ctx.Done()
+						fmt.Println("Shutting down...")
+						return
+					}
+
 					// Explicit-or-stored only: never suggest the public testnet
 					// as a join target without the user's explicit ack.
 					displayControlPlane := controlPlaneAddr
@@ -482,7 +704,7 @@ func main() {
 							displayControlPlane = h
 						}
 					}
-					logger.Infof("No identity found. Starting unauthenticated sidecar for enrollment over MCP...")
+					logger.Info("No identity found. Starting unauthenticated sidecar for enrollment over MCP...")
 					unauthSrv, err := node.StartUnauthSidecarServer(displayControlPlane, bindAddrFlag, resolveSocketPath(cmd), tlsCertFlag, tlsKeyFlag)
 					if err != nil {
 						logger.Fatalf("Failed to start unauthenticated sidecar: %v", err)
@@ -495,12 +717,15 @@ func main() {
 				}
 				logger.Infoln("Using stored identity.")
 
+				stored, _ := store.LoadControlPlaneURL()
 				if controlPlaneAddr != "" {
-					stored, _ := store.LoadControlPlaneURL()
 					normalizedAddr := normalizeControlPlaneURL(controlPlaneAddr)
 					if stored != "" && normalizedAddr != normalizeControlPlaneURL(stored) {
 						logger.Fatalf("--control-plane %q does not match the mesh this node's stored identity was enrolled with (%s). A node's identity is only valid for the mesh that issued it: re-run with --join to switch interactively (%q clears it non-interactively), rather than pointing this one at a different mesh.", controlPlaneAddr, stored, "agentmesh-node reset")
 					}
+				}
+				if err := tlsconfig.ValidateCACertURL(caCertFlag, stored); err != nil {
+					logger.Fatalf("%v (run %q and re-enroll against https://)", err, "agentmesh-node reset")
 				}
 
 				if len(controlPlanePubKey) == 0 {
@@ -512,7 +737,7 @@ func main() {
 					logger.Fatalf("Failed to initialize mesh node: %v", err)
 				}
 				if err := meshNode.SyncControlPlane(ctx); err != nil {
-					logger.Warnf("Control plane sync before start failed (using stored config): %v", err)
+					logger.Warnw("Control plane sync before start failed (using stored config)", "error", err)
 				}
 				if err := meshNode.Start(ctx); err != nil {
 					logger.Fatalf("Failed to start mesh node: %v", err)
@@ -565,26 +790,26 @@ func main() {
 				if bootstrapTokenFlag != "" {
 					err = meshNode.EnrollBootstrap(enrollCtx, controlPlaneAddr, bootstrapTokenFlag)
 				} else {
-					err = meshNode.Enroll(enrollCtx, controlPlaneAddr, jwtStr)
+					err = meshNode.EnrollWithRecovery(enrollCtx, controlPlaneAddr, jwtStr)
 				}
 				if err != nil {
 					if teardownErr := meshNode.Teardown(); teardownErr != nil {
-						logger.Errorf("Teardown failed during enrollment error cleanup: %v", teardownErr)
+						logger.Errorw("Teardown failed during enrollment error cleanup", "error", teardownErr)
 					}
 					enrollCancel()
 					logger.Fatalf("Enrollment failed: %v", err)
 				}
 				if err := store.SaveControlPlaneURL(controlPlaneAddr); err != nil {
-					logger.Warnf("Failed to save control plane URL: %v", err)
+					logger.Warnw("Failed to save control plane URL", "error", err)
 				}
 				if controlPlaneInfo != nil {
 					if err := store.SaveOIDCConfig(controlPlaneInfo.OidcIssuer, controlPlaneInfo.ClientId, controlPlaneInfo.Audience); err != nil {
-						logger.Warnf("Failed to save OIDC config: %v", err)
+						logger.Warnw("Failed to save OIDC config", "error", err)
 					}
 				}
 
 				if teardownErr := meshNode.Teardown(); teardownErr != nil {
-					logger.Errorf("Failed to teardown enrollment node: %v", teardownErr)
+					logger.Errorw("Failed to teardown enrollment node", "error", teardownErr)
 				}
 				enrollCancel()
 
@@ -596,13 +821,13 @@ func main() {
 					logger.Fatalf("Failed to load mesh config after enrollment: %v", err)
 				}
 
-				logger.Debugf("listenAddrs: %v, allowLoopback: %v", listenAddrs, allowLoopbackFlag)
+				logger.Debugw("Initializing node after enrollment", "listen_addrs", listenAddrs, "allow_loopback", allowLoopbackFlag)
 				meshNode, err = node.NewAgentMeshNode(buildRuntimeNodeOptions(priv, controlPlanePubKey, parseRouterAddrs(storedAddrs)))
 				if err != nil {
 					logger.Fatalf("Failed to initialize node after enrollment: %v", err)
 				}
 				if err := meshNode.SyncControlPlane(ctx); err != nil {
-					logger.Warnf("Control plane sync after enrollment failed (using enrollment config): %v", err)
+					logger.Warnw("Control plane sync after enrollment failed (using enrollment config)", "error", err)
 				}
 				if err := meshNode.Start(ctx); err != nil {
 					logger.Fatalf("Failed to start node after enrollment: %v", err)
@@ -624,18 +849,58 @@ func main() {
 				meshNode.StartRenewalLoop(ctx, oidcIssuerFlag, clientIDFlag, clientSecretFlag, jwtPathFlag)
 			}
 
-			// Start Sidecar API Server (multiplexed with MCP)
-			sidecarSrv, err := node.StartSidecarServer(meshNode, bindAddrFlag, resolveSocketPath(cmd), apiTokenFlag, tlsCertFlag, tlsKeyFlag, tlsCAFlag)
+			// Initialize GatewayRuntime wrapping the live mesh node and start both
+			// the agent-facing sidecar+LLM gateway and the operator-only socket.
+			dataDir := resolveDataDir()
+			if wantLocalGateway && apiTokenFlag == "" && bindAddrFlag != "" && tlsCAFlag == "" {
+				_, tokPath, tokErr := ensureDaemonToken(dataDir)
+				if tokErr != nil {
+					logger.Fatalf("Failed to ensure gateway API token: %v", tokErr)
+				}
+				if tokPath != "" {
+					rawTok, rErr := os.ReadFile(tokPath) // #nosec G304 -- daemon token file inside dataDir
+					if rErr != nil {
+						logger.Fatalf("Failed to read gateway API token %s: %v", tokPath, rErr)
+					}
+					apiTokenFlag = strings.TrimSpace(string(rawTok))
+					if apiTokenFlag == "" {
+						logger.Fatalf("Gateway API token file %s is empty", tokPath)
+					}
+				}
+			}
+			rt, err := node.NewGatewayRuntime(ctx, node.GatewayRuntimeOptions{
+				DataDir:       dataDir,
+				Store:         store,
+				NodeConfig:    nodeConfig,
+				ManagedPolicy: managedPolicy,
+				InitialNode:   meshNode,
+				AttachFn:      attachMeshFromRequest,
+				UsePresets:    true,
+				ProbeOllama:   wantLocalGateway,
+			})
 			if err != nil {
+				logger.Fatalf("Failed to initialize gateway runtime: %v", err)
+			}
+			acpCtrl, err := newACPController(rt)
+			if err != nil {
+				_ = rt.Close(context.Background())
+				logger.Fatalf("Failed to initialize ACP supervisor controller: %v", err)
+			}
+			rt.SetACPController(acpCtrl)
+
+			sidecarSrv, opSrv, err := node.StartGatewaySidecarServer(rt, bindAddrFlag, resolveSocketPath(cmd), resolveOperatorSocketPath(cmd), apiTokenFlag, tlsCertFlag, tlsKeyFlag, tlsCAFlag)
+			if err != nil {
+				_ = rt.Close(context.Background())
 				logger.Fatalf("Failed to start sidecar server: %v", err)
 			}
 			defer func() {
 				shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer shutdownCancel()
 				_ = sidecarSrv.Shutdown(shutdownCtx)
-				if err := meshNode.Teardown(); err != nil {
-					logger.Warnf("Error during mesh node teardown: %v", err)
+				if opSrv != nil {
+					_ = opSrv.Shutdown(shutdownCtx)
 				}
+				_ = rt.Close(shutdownCtx)
 			}()
 
 			if metricsAddrFlag != "" {
@@ -655,7 +920,7 @@ func main() {
 					logger.Fatalf("Failed to serve profiles on %s: %v", pprofAddrFlag, err)
 				}
 				defer func() { _ = pprofSrv.Close() }()
-				logger.Infof("Profiles at http://%s/debug/pprof/", pprofSrv.Addr)
+				logger.Infow("Serving profiles", "url", "http://"+pprofSrv.Addr+"/debug/pprof/")
 			}
 
 			fmt.Printf("Agent Mesh Node Online.\nPeerID: %s\nListening on: %v\n", meshNode.Host.ID(), meshNode.Host.Addrs())
@@ -672,9 +937,16 @@ func main() {
 		Args:  cobra.MaximumNArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			ctx := cmd.Context()
+			managedPolicy, err := node.LoadManagedPolicy(node.DefaultManagedPolicyPath)
+			if err != nil {
+				logger.Fatalf("Failed to load managed policy %s: %v", node.DefaultManagedPolicyPath, err)
+			}
 			targetControlPlane := ""
 			if len(args) > 0 {
 				targetControlPlane = args[0]
+			}
+			if targetControlPlane == "" && managedPolicy != nil && strings.TrimSpace(managedPolicy.ControlPlaneURL) != "" {
+				targetControlPlane = managedPolicy.ControlPlaneURL
 			}
 
 			if targetControlPlane == "" {
@@ -682,12 +954,72 @@ func main() {
 			}
 
 			targetControlPlane = normalizeControlPlaneURL(targetControlPlane)
+			if err := checkManagedControlPlane(managedPolicy, targetControlPlane); err != nil {
+				logger.Fatalf("%v", err)
+			}
+			if err := tlsconfig.ValidateCACertURL(caCertFlag, targetControlPlane); err != nil {
+				logger.Fatalf("Invalid --ca-cert configuration: %v", err)
+			}
+			if err := api.ValidateControlPlaneTransport(targetControlPlane, insecureControlPlaneFlag); err != nil {
+				logger.Fatalf("%v", err)
+			}
 
 			bootstrapTokenFlag = resolveSecretFlag("bootstrap-token", bootstrapTokenFlag, bootstrapTokenPathFlag)
+
+			// If a local gateway daemon is already running on operator.sock, run
+			// daemon-assisted hot attach so agent.db never suffers a bbolt lock
+			// collision and running coding agents switch to mesh mode live.
+			opSock := resolveOperatorSocketPath(cmd)
+			if operatorSocketAlive(opSock) {
+				var jwtStr, refreshTok string
+				var cpInfo *api.ControlPlaneInfoResponse
+				if bootstrapTokenFlag == "" {
+					var loginErr error
+					jwtStr, cpInfo, refreshTok, loginErr = interactiveJoin(ctx, nil, targetControlPlane)
+					if loginErr != nil {
+						logger.Fatalf("Failed to join: %v", loginErr)
+					}
+				}
+				initialMode := api.GatewayMode_GATEWAY_MODE_MESH
+				if gatewayModeFlag != "" {
+					m, mErr := api.ParseGatewayMode(gatewayModeFlag)
+					if mErr != nil {
+						logger.Fatalf("Invalid --mode %q: %v", gatewayModeFlag, mErr)
+					}
+					initialMode = m
+				}
+				attachReq := &api.GatewayMeshAttachRequest{
+					ControlPlaneUrl: targetControlPlane,
+					Jwt:             jwtStr,
+					BootstrapToken:  bootstrapTokenFlag,
+					InitialMode:     initialMode,
+				}
+				if cpInfo != nil {
+					attachReq.OidcSession = &api.OIDCSession{
+						Issuer:       cpInfo.GetOidcIssuer(),
+						ClientId:     cpInfo.GetClientId(),
+						Audience:     cpInfo.GetAudience(),
+						RefreshToken: refreshTok,
+					}
+				}
+				var st api.GatewayStatusResponse
+				if err := operatorProtoJSON(ctx, opSock, "POST", "/gateway/mesh/attach", attachReq, &st, 30*time.Second); err != nil {
+					logger.Fatalf("Failed to attach running gateway to mesh: %v", err)
+				}
+				fmt.Printf("Successfully attached running gateway to Agent Mesh!\nMode: %s\nPeerID: %s\n",
+					strings.ToUpper(api.GatewayModeString(st.GetMode())), st.GetPeerId())
+				return
+			}
 
 			store, err := node.NewStore(resolveDataDir())
 			if err != nil {
 				logger.Fatalf("Failed to open store: %v", err)
+			}
+			if storedCP, _ := store.LoadControlPlaneURL(); storedCP != "" {
+				if err := checkManagedMeshSwitchAllowed(managedPolicy, storedCP, targetControlPlane); err != nil {
+					_ = store.Close()
+					logger.Fatalf("%v", err)
+				}
 			}
 
 			nodeConfig, err := node.LoadNodeConfig(configFile)
@@ -696,14 +1028,14 @@ func main() {
 			}
 			defer func() {
 				if err := store.Close(); err != nil {
-					logger.Errorf("closing store: %v", err)
+					logger.Errorw("Failed to close store", "error", err)
 				}
 			}()
 
 			var jwtStr string
 			var controlPlaneInfo *api.ControlPlaneInfoResponse
 			if bootstrapTokenFlag == "" {
-				jwtStr, controlPlaneInfo, err = interactiveJoin(ctx, store, targetControlPlane)
+				jwtStr, controlPlaneInfo, _, err = interactiveJoin(ctx, store, targetControlPlane)
 				if err != nil {
 					logger.Fatalf("Failed to join: %v", err)
 				}
@@ -760,6 +1092,7 @@ func main() {
 				RequiredRole:             api.RoleNode,
 				ControlPlaneSyncInterval: controlPlaneSyncIntervalFlag,
 				BootstrapTokenPath:       bootstrapTokenPathFlag,
+				CACertPath:               caCertFlag,
 			})
 			if err != nil {
 				logger.Fatalf("Failed to initialize node for enrollment: %v", err)
@@ -769,24 +1102,24 @@ func main() {
 			}
 			defer func() {
 				if err := meshNode.Teardown(); err != nil {
-					logger.Warnf("Error during mesh node teardown: %v", err)
+					logger.Warnw("Error during mesh node teardown", "error", err)
 				}
 			}()
 
 			if bootstrapTokenFlag != "" {
 				err = meshNode.EnrollBootstrap(ctx, targetControlPlane, bootstrapTokenFlag)
 			} else {
-				err = meshNode.Enroll(ctx, targetControlPlane, jwtStr)
+				err = meshNode.EnrollWithRecovery(ctx, targetControlPlane, jwtStr)
 			}
 			if err != nil {
 				logger.Fatalf("Enrollment failed: %v", err)
 			}
 			if err := store.SaveControlPlaneURL(targetControlPlane); err != nil {
-				logger.Warnf("Failed to save control plane URL: %v", err)
+				logger.Warnw("Failed to save control plane URL", "error", err)
 			}
 			if bootstrapTokenFlag == "" {
 				if err := store.SaveOIDCConfig(controlPlaneInfo.OidcIssuer, controlPlaneInfo.ClientId, controlPlaneInfo.Audience); err != nil {
-					logger.Warnf("Failed to save OIDC config: %v", err)
+					logger.Warnw("Failed to save OIDC config", "error", err)
 				}
 			}
 
@@ -803,6 +1136,14 @@ func main() {
 			"in its data directory, including the key behind its PeerID, so the next\n" +
 			"start behaves like a first start.",
 		Run: func(cmd *cobra.Command, args []string) {
+			managedPolicy, err := node.LoadManagedPolicy(node.DefaultManagedPolicyPath)
+			if err != nil {
+				logger.Fatalf("Failed to load managed policy %s: %v", node.DefaultManagedPolicyPath, err)
+			}
+			if err := checkManagedResetAllowed(managedPolicy); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
 			dataDir := resolveDataDir()
 			if resetAllFlag {
 				if err := confirmPurge(dataDir); err != nil {
@@ -831,7 +1172,7 @@ func main() {
 			}
 			defer func() {
 				if err := store.Close(); err != nil {
-					logger.Errorf("closing store: %v", err)
+					logger.Errorw("Failed to close store", "error", err)
 				}
 			}()
 			if err := store.ResetMeshIdentity(); err != nil {
@@ -856,6 +1197,8 @@ func main() {
 	runCmd.Flags().StringVar(&controlPlanePublicKeyFlag, "control-plane-public-key", "", "Control plane public key (32-byte Hex)")
 	runCmd.Flags().StringVar(&bindAddrFlag, "bind-addr", "127.0.0.1:8080", "Local TCP address for the HTTP server (MCP and Sidecar API); pass an empty value to serve only on the Unix socket")
 	runCmd.Flags().StringVar(&socketPathFlag, "socket-path", "", "Unix socket serving the same API, where the socket's owner-only permissions replace the API token (defaults to <data-dir>/"+node.DefaultSocketName+"; pass an empty value to disable)")
+	runCmd.Flags().BoolVar(&gatewayFlag, "gateway", false, "Start local-first multi-protocol LLM gateway mode even before joining a mesh")
+	runCmd.Flags().StringVar(&gatewayModeFlag, "mode", "", "Initial gateway trust-zone mode: mesh, public, both, or offline")
 	runCmd.Flags().StringVar(&metricsAddrFlag, "metrics-addr", "", "Serve Prometheus /metrics, /healthz and /readyz on this address without authentication (e.g. 0.0.0.0:9090), for scrapers and probes that hold no API token; off by default")
 	runCmd.Flags().StringVar(&pprofAddrFlag, "pprof-addr", "", "Serve Go runtime profiles under /debug/pprof/ on this address (e.g. 127.0.0.1:6060); unauthenticated and a heap profile is a memory dump, so bind it to loopback and reach it through a port-forward; off by default")
 	runCmd.Flags().StringVar(&discoveryIntervalFlag, "discovery-interval", node.DefaultDiscoveryInterval, "Delay before the first announcement of this node's services to the DHT, capped at 5s; they are re-announced every reprovide interval of the mesh after that (agentmesh-control-plane --dht-reprovide-interval)")
@@ -883,6 +1226,7 @@ func main() {
 	joinCmd.Flags().BoolVar(&offlineAccessFlag, "offline-access", false, "Request OIDC offline access/refresh token for automatic renewal")
 	joinCmd.Flags().StringVar(&bootstrapTokenFlag, "bootstrap-token", "", "Pre-shared bootstrap token for enrollment")
 	joinCmd.Flags().StringVar(&bootstrapTokenPathFlag, "bootstrap-token-path", "", "Path to file containing the bootstrap token (recommended over --bootstrap-token)")
+	joinCmd.Flags().StringVar(&gatewayModeFlag, "mode", "", "Initial gateway mode when hot-attaching a running daemon (defaults to mesh)")
 	runCmd.Flags().StringVar(&apiTokenPathFlag, "api-token-path", "", "Path to file containing the static Bearer token for API authorization (or env AGENTMESH_API_TOKEN)")
 	runCmd.Flags().StringVar(&tlsCertFlag, "tls-cert", "", "Path to TLS certificate for sidecar API")
 	runCmd.Flags().StringVar(&tlsKeyFlag, "tls-key", "", "Path to TLS key for sidecar API")
@@ -894,21 +1238,36 @@ func main() {
 	runCmd.Flags().StringVar(&secretsDirFlag, "secrets-dir", node.DefaultSecretsDir, "Directory holding the credentials named by the control plane's egress destinations, one file per credential name")
 	rootCmd.PersistentFlags().StringVar(&controlPlaneAddr, "control-plane", "", "Control plane URL")
 	rootCmd.PersistentFlags().BoolVar(&insecureControlPlaneFlag, "insecure-control-plane", false, "Accept a plaintext http:// control plane URL to a non-loopback host (whoever answers it becomes this node's trust root; only for networks you already trust)")
+	rootCmd.PersistentFlags().StringVar(&caCertFlag, "ca-cert", "", "Path to PEM CA certificate bundle used to verify mesh control plane and router TLS certificates (applies to mesh connections only; does not affect OIDC or egress)")
 	rootCmd.PersistentFlags().StringVar(&configFile, "config", node.DefaultConfigFile, "Path to agentmesh-node.yaml configuration file")
 	rootCmd.PersistentFlags().StringVar(&oidcIssuerFlag, "oidc-issuer", "", "OIDC Issuer URL")
 	rootCmd.PersistentFlags().StringVar(&deviceAuthURLFlag, "device-auth-url", "", "OIDC Device Authorization URL")
 	rootCmd.PersistentFlags().StringVar(&audienceFlag, "audience", api.DefaultAudience, "OIDC Audience")
 	rootCmd.PersistentFlags().StringVar(&dataDirFlag, "data-dir", "", "Override directory for the agent store (defaults to OS user config dir)")
+	rootCmd.PersistentFlags().StringVar(&operatorSocketPathFlag, "operator-socket-path", "", "Operator-only Unix socket for gateway control commands (defaults to <data-dir>/"+node.DefaultOperatorSocketName+"; pass an empty value to disable)")
 	rootCmd.PersistentFlags().BoolVar(&headlessFlag, "headless", false, "Force headless out-of-band (OOB) authentication flow")
 	rootCmd.PersistentFlags().StringVar(&authModeFlag, "auth-mode", "auto", "Interactive enrollment auth mode: auto, device, oob, or browser")
 
 	rootCmd.AddCommand(runCmd)
 	rootCmd.AddCommand(joinCmd)
 	rootCmd.AddCommand(resetCmd)
+	rootCmd.AddCommand(newInitCmd())
+	rootCmd.AddCommand(newModeCmd())
+	rootCmd.AddCommand(newUseCmd())
+	rootCmd.AddCommand(newWrapCmd())
+	rootCmd.AddCommand(newUsageCmd())
+	rootCmd.AddCommand(newUICmd())
+	rootCmd.AddCommand(newStatuslineCmd())
+	rootCmd.AddCommand(newDetachCmd())
+	rootCmd.AddCommand(newShellInitCmd())
 	rootCmd.AddCommand(newStateCmd())
 	rootCmd.AddCommand(newSkillCmd())
+	rootCmd.AddCommand(newServiceCmd())
+	rootCmd.AddCommand(newMCPStdioCmd())
 	rootCmd.AddCommand(newDebugCmd())
 	rootCmd.AddCommand(newForwardCmd())
+	rootCmd.AddCommand(newPairCmd())
+	rootCmd.AddCommand(newACPCmd())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -917,7 +1276,7 @@ func main() {
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigChan
-		fmt.Println("\n[Signal] Received interrupt, shutting down...")
+		_, _ = fmt.Fprintln(os.Stderr, "\n[Signal] Received interrupt, shutting down...")
 		cancel()
 		signal.Stop(sigChan)
 	}()
@@ -954,4 +1313,47 @@ func resolveSocketPath(cmd *cobra.Command) string {
 		return socketPathFlag
 	}
 	return filepath.Join(resolveDataDir(), node.DefaultSocketName)
+}
+
+func persistAttachOIDCSession(store *node.Store, oidc *api.OIDCSession) {
+	if store == nil || oidc == nil {
+		return
+	}
+	if oidc.GetIssuer() != "" {
+		if err := store.SaveOIDCConfig(oidc.GetIssuer(), oidc.GetClientId(), oidc.GetAudience()); err != nil {
+			logger.Warnw("Failed to persist OIDC config after attach", "error", err)
+		}
+	}
+	if oidc.GetRefreshToken() != "" {
+		if err := store.SaveRefreshToken(oidc.GetRefreshToken()); err != nil {
+			logger.Warnw("Failed to persist OIDC refresh token after attach", "error", err)
+		}
+	}
+}
+
+func checkManagedControlPlane(mp *api.ManagedPolicy, targetURL string) error {
+	if mp == nil || strings.TrimSpace(mp.ControlPlaneURL) == "" {
+		return nil
+	}
+	if !api.ControlPlaneURLMatches(targetURL, mp.ControlPlaneURL) {
+		return fmt.Errorf("control plane %q is forbidden by OS managed policy (required: %s)", targetURL, mp.ControlPlaneURL)
+	}
+	return nil
+}
+
+func checkManagedResetAllowed(mp *api.ManagedPolicy) error {
+	if mp != nil && mp.ForbidMeshDetach {
+		return fmt.Errorf("reset is forbidden by OS managed policy (forbid_mesh_detach is set)")
+	}
+	return nil
+}
+
+func checkManagedMeshSwitchAllowed(mp *api.ManagedPolicy, storedURL, targetURL string) error {
+	if err := checkManagedControlPlane(mp, targetURL); err != nil {
+		return err
+	}
+	if mp != nil && mp.ForbidMeshDetach && storedURL != "" && !api.ControlPlaneURLMatches(storedURL, targetURL) {
+		return fmt.Errorf("switching from enrolled mesh %q to %q is forbidden by OS managed policy (forbid_mesh_detach is set)", storedURL, targetURL)
+	}
+	return nil
 }

@@ -144,7 +144,8 @@ services:
 ```
 
 When `agentmesh-node` starts and announces the service, it logs the public URL
-from the mesh's router lease and exposes it in `agentmesh-node debug services`:
+from the mesh's router lease and exposes it under `ingress_urls` in
+`agentmesh-node debug mesh-info`:
 
 ```text
 [Ingress] Published a2a://coder at https://bananas.sam-mesh.dev/ingress/12D3KooW.../a2a/coder (auth_mode=edge)
@@ -230,6 +231,25 @@ Combining `auth_mode: passthrough` with `target_auth_path` or inline credentials
 in `target_url` (`http://user:pass@host`) is rejected at config validation and
 service registration so node-local static backend credentials can never be
 injected on unauthenticated external passthrough routes.
+
+## Signed read-only ingress documents (Kademlia DHT)
+
+In addition to proxying live inbound services (`a2a`, `mcp`, `inference`), nodes granted `allow_ingress_documents` on their `PolicyRole` (or selected by an `EgressDestination` with `signing.publish_public_key: true` or `ingress_documents`) can publish signed read-only metadata documents under their `PeerKey` in the Kademlia directory. Routers serve them at:
+
+```text
+GET/HEAD /ingress/<peer_id>/<document_path>
+```
+
+For example:
+- `/ingress/<peer_id>/.well-known/jwks.json`
+- `/ingress/<peer_id>/.well-known/http-message-signatures-directory`
+- `/ingress/<peer_id>/.well-known/ucp-profile.json`
+
+Security properties:
+- **Zero inbound stream to the node:** Routers look up `PeerKey(<peer_id>)` across Kademlia-closest routers and serve verified documents directly from the directory.
+- **Offline Ed25519 authenticity & expiry:** Every `IngressDocumentBundle` is signed by `<peer_id>`'s Ed25519 libp2p identity key (`peerID.ExtractPublicKey()`), bounded by `expire_time`, and checked for monotonic `sign_time` on `Provide` and Kademlia `Place`, with signature and `expire_time` re-verified on `FindPeer` and before HTTP serving.
+- **Router-origin XSS protection & trust model:** Every mesh router belongs to a single operator's control plane; publishing ingress documents is deny-by-default and requires operator-authored policy (`allow_ingress_documents` or `EgressDestination.served_by`), so peer-scoped documents pre-signed for the router's `@authority` remain under operator control (and can be reverse-proxied from origin-root `/.well-known/http-message-signatures-directory`). Only `application/json`, `application/*+json`, and `text/plain` media types and a strict allowlist of lowercase extra headers (`signature`, `signature-input`, `content-digest`, `repr-digest`, and bounded `cache-control` with `max-age<=300`) are accepted; routers always emit `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`, and omit `Content-Digest` (plus paired `Signature`/`Signature-Input`) on `HEAD` responses per RFC 9530 §6.3. Reserved service-type prefixes (`a2a`, `mcp`, `inference`, `egress`) cannot be shadowed, policy-withdrawn peers stop serving on sync (until cached records expire), and banned peers immediately return `404`.
+- **In-mesh offline lookup:** Other mesh nodes can call `LookupPeerDocuments(ctx, peerID)` (via `DirectoryFindPeer`) and verify the same signed bundle offline without trusting intermediate routers.
 
 ## Operator deployment
 

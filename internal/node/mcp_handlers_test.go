@@ -20,9 +20,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -186,7 +188,7 @@ func TestHandleFindRemoteTools_SinglePeer(t *testing.T) {
 		{Name: "review_pr", Description: "Run a code review", InputSchema: map[string]any{"type": "object"}},
 		{Name: "add_comment", Description: "Add a comment", InputSchema: map[string]any{"type": "object"}},
 	}
-	hostedSrv := httptest.NewServer(newFakeMCPHandler(t, tools))
+	hostedSrv := httptest.NewServer(newFakeMCPHandler(t, tools, &mcp.ServerOptions{PageSize: 1}))
 	defer hostedSrv.Close()
 
 	nodeA, cleanupA := startBareNode(t, ctx)
@@ -1063,6 +1065,7 @@ func TestHandleDescribeRemoteTool_RoundTrip(t *testing.T) {
 	enrollUnderRoot(t, nodeA, nodeB)
 
 	tools := []*mcp.Tool{
+		{Name: "add_comment", InputSchema: map[string]any{"type": "object"}},
 		{
 			Name:        "review_pr",
 			Description: "Run a code review",
@@ -1081,7 +1084,7 @@ func TestHandleDescribeRemoteTool_RoundTrip(t *testing.T) {
 			},
 		},
 	}
-	hostedSrv := httptest.NewServer(newFakeMCPHandler(t, tools))
+	hostedSrv := httptest.NewServer(newFakeMCPHandler(t, tools, &mcp.ServerOptions{PageSize: 1}))
 	defer hostedSrv.Close()
 
 	regReq := &api.RegisterServiceRequest{
@@ -1214,9 +1217,13 @@ func TestNewMCPHandler_RegistersDescribeRemoteTool(t *testing.T) {
 
 // newFakeMCPHandler returns an http.Handler serving a tiny MCP server over
 // streamable-http with the given tools registered.
-func newFakeMCPHandler(t *testing.T, tools []*mcp.Tool) http.Handler {
+func newFakeMCPHandler(t *testing.T, tools []*mcp.Tool, opts ...*mcp.ServerOptions) http.Handler {
 	t.Helper()
-	srv := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0.0.1"}, nil)
+	var options *mcp.ServerOptions
+	if len(opts) > 0 {
+		options = opts[0]
+	}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0.0.1"}, options)
 	for _, tool := range tools {
 		toolCopy := tool
 		srv.AddTool(toolCopy, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1254,5 +1261,210 @@ func newPreDiscoverMCPHandler(t *testing.T, tools []*mcp.Tool) http.Handler {
 			}
 		}
 		real.ServeHTTP(w, r)
+	})
+}
+
+func TestHandleFindRemoteTools_Intent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	backend := httptest.NewServer(newFakeMCPHandler(t, []*mcp.Tool{
+		{Name: "add_comment", Description: "Add a comment", InputSchema: map[string]any{"type": "object"}},
+		{Name: "review_changes", Description: "Inspect modifications", InputSchema: map[string]any{"type": "object"}},
+		{Name: "review_pr", Description: "Review a pull request", InputSchema: map[string]any{"type": "object"}},
+	}))
+	defer backend.Close()
+	caller, cleanupCaller := startBareNode(t, ctx)
+	defer cleanupCaller()
+	provider, cleanupProvider := startBareNode(t, ctx)
+	defer cleanupProvider()
+	_, root := enrollUnderRoot(t, caller, provider)
+	if err := buildAndSaveCustomBiscuit(caller, root, []string{"mcp://code-reviewer", "system://mesh.catalog"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := caller.Host.Connect(ctx, peer.AddrInfo{ID: provider.Host.ID(), Addrs: provider.Host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"code-reviewer", "private-review"} {
+		if err := provider.RegisterService(ctx, &api.RegisterServiceRequest{
+			Service: &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_MCP, Name: name},
+			Backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: backend.URL},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, service, exact, intent string
+		wantTools                    []string
+	}{
+		{
+			// Only the tool name contains both query words, and it starts
+			// behind add_comment in the unranked catalogue.
+			name: "snake_case name matches natural language", intent: "review changes",
+			wantTools: []string{"review_changes", "review_pr", "add_comment"},
+		},
+		{
+			name: "multi-word coverage outranks single-word match", intent: "review pull request",
+			wantTools: []string{"review_pr", "review_changes", "add_comment"},
+		},
+		{
+			name: "bare service", service: "code-reviewer", intent: "review pull request",
+			wantTools: []string{"review_pr", "review_changes", "add_comment"},
+		},
+		{
+			name: "namespaced service", service: "mcp://code-reviewer", intent: "review pull request",
+			wantTools: []string{"review_pr", "review_changes", "add_comment"},
+		},
+		{
+			name: "exact name wins over conflicting intent", exact: "add_comment", intent: "review pull request",
+			wantTools: []string{"add_comment"},
+		},
+		{
+			// Intent is a ranking hint, so zero overlap retains all authorized
+			// tools in deterministic tool-name order rather than hiding them.
+			name: "no overlap retains catalogue", intent: "weather forecast",
+			wantTools: []string{"add_comment", "review_changes", "review_pr"},
+		},
+		{name: "denied service stays hidden", service: "private-review", intent: "review pull request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, _, err := caller.handleFindRemoteTools(ctx, nil, FindRemoteToolsParams{
+				PeerID: provider.Host.ID().String(), ServiceName: tc.service, ToolName: tc.exact, Intent: tc.intent,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows []remoteToolRow
+			if err := json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &rows); err != nil {
+				t.Fatal(err)
+			}
+			var gotTools []string
+			for _, row := range rows {
+				gotTools = append(gotTools, strings.TrimPrefix(row.ToolName, "mcp://code-reviewer/"))
+				if row.PeerID != provider.Host.ID().String() || !strings.HasPrefix(row.ToolName, "mcp://code-reviewer/") || row.Error != "" {
+					t.Errorf("unexpected or unauthorized row: %+v", row)
+				}
+			}
+			if !slices.Equal(gotTools, tc.wantTools) {
+				t.Errorf("tools = %v, want %v", gotTools, tc.wantTools)
+			}
+		})
+	}
+}
+
+type fakeToolLister struct {
+	fn    func(ctx context.Context, cursor string) (*mcp.ListToolsResult, error)
+	calls int
+}
+
+func (f *fakeToolLister) ListTools(ctx context.Context, params *mcp.ListToolsParams) (*mcp.ListToolsResult, error) {
+	f.calls++
+	cursor := ""
+	if params != nil {
+		cursor = params.Cursor
+	}
+	return f.fn(ctx, cursor)
+}
+
+func TestListToolsBounded(t *testing.T) {
+	t.Run("multi-page happy path", func(t *testing.T) {
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, cursor string) (*mcp.ListToolsResult, error) {
+				switch cursor {
+				case "":
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "a"}}, NextCursor: "p2"}, nil
+				case "p2":
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "b"}}, NextCursor: "p3"}, nil
+				case "p3":
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "c"}}}, nil
+				default:
+					return nil, fmt.Errorf("unexpected cursor %q", cursor)
+				}
+			},
+		}
+		var names []string
+		if err := listToolsBounded(context.Background(), lister, func(tool *mcp.Tool) bool {
+			names = append(names, tool.Name)
+			return false
+		}); err != nil {
+			t.Fatalf("listToolsBounded: %v", err)
+		}
+		if strings.Join(names, ",") != "a,b,c" {
+			t.Fatalf("got %v, want [a b c]", names)
+		}
+	})
+
+	t.Run("detects cursor cycle", func(t *testing.T) {
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, cursor string) (*mcp.ListToolsResult, error) {
+				if cursor == "" {
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "a"}}, NextCursor: "loop"}, nil
+				}
+				return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "b"}}, NextCursor: "loop"}, nil
+			},
+		}
+		err := listToolsBounded(context.Background(), lister, func(*mcp.Tool) bool { return false })
+		if err == nil || !strings.Contains(err.Error(), "cycle") {
+			t.Fatalf("err = %v, want cursor cycle error", err)
+		}
+		if lister.calls != 2 {
+			t.Fatalf("calls = %d, want 2", lister.calls)
+		}
+	})
+
+	t.Run("enforces maxCatalogPages", func(t *testing.T) {
+		n := 0
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, _ string) (*mcp.ListToolsResult, error) {
+				n++
+				return &mcp.ListToolsResult{
+					Tools:      []*mcp.Tool{{Name: fmt.Sprintf("t%d", n)}},
+					NextCursor: fmt.Sprintf("c%d", n),
+				}, nil
+			},
+		}
+		err := listToolsBounded(context.Background(), lister, func(*mcp.Tool) bool { return false })
+		if err == nil || !strings.Contains(err.Error(), "pages") {
+			t.Fatalf("err = %v, want max pages error", err)
+		}
+		if lister.calls != maxCatalogPages {
+			t.Fatalf("calls = %d, want %d", lister.calls, maxCatalogPages)
+		}
+	})
+
+	t.Run("enforces maxCatalogTools", func(t *testing.T) {
+		page := make([]*mcp.Tool, 500)
+		for i := range page {
+			page[i] = &mcp.Tool{Name: fmt.Sprintf("t%d", i)}
+		}
+		n := 0
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, _ string) (*mcp.ListToolsResult, error) {
+				n++
+				return &mcp.ListToolsResult{Tools: page, NextCursor: fmt.Sprintf("c%d", n)}, nil
+			},
+		}
+		err := listToolsBounded(context.Background(), lister, func(*mcp.Tool) bool { return false })
+		if err == nil || !strings.Contains(err.Error(), "tools") {
+			t.Fatalf("err = %v, want max tools error", err)
+		}
+	})
+
+	t.Run("stops early when callback returns true", func(t *testing.T) {
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, cursor string) (*mcp.ListToolsResult, error) {
+				return &mcp.ListToolsResult{
+					Tools:      []*mcp.Tool{{Name: "target"}, {Name: "other"}},
+					NextCursor: "never-fetched",
+				}, nil
+			},
+		}
+		if err := listToolsBounded(context.Background(), lister, func(tool *mcp.Tool) bool {
+			return tool.Name == "target"
+		}); err != nil {
+			t.Fatalf("listToolsBounded: %v", err)
+		}
+		if lister.calls != 1 {
+			t.Fatalf("calls = %d, want 1", lister.calls)
+		}
 	})
 }

@@ -16,6 +16,7 @@ package node
 
 import (
 	"context"
+	"strings"
 
 	"github.com/libp2p/go-libp2p/core/connmgr"
 	"github.com/libp2p/go-libp2p/core/control"
@@ -74,9 +75,13 @@ func (g *nodeConnGate) InterceptSecured(dir network.Direction, p peer.ID, n netw
 // or serves the internal MCP catalog if the TargetService is empty/catalog.
 func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext) {
 	// If the TargetService is for a registered local backend, dumb-pipe proxy to it.
+	// Restrict the built-in catalog MCP server to an empty target or the explicit
+	// system://mesh.catalog target so grants like mcp://* cannot bypass the
+	// system://mesh.catalog requirement (R3-S07-05).
 	target := reqCtx.Target
 	targetType, targetName := api.ParseServiceTarget(target)
-	if target != "" && targetName != api.CatalogTarget {
+	isCatalogTarget := target == "" || (strings.EqualFold(targetType, "system") && targetName == api.CatalogTarget)
+	if !isCatalogTarget {
 		if n.services == nil {
 			logger.Errorf("[MCP] Service registry is not initialized")
 			_ = s.Reset()
@@ -87,7 +92,9 @@ func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext)
 		if t, err := api.ParseServiceType(targetType); err == nil && t == api.ServiceType_SERVICE_TYPE_MCP {
 			if svc, ok := n.services.GetTyped(t, targetName); ok {
 				if mcpSvc, isMcp := svc.(*MCPService); isMcp {
-					mcpSvc.HandleStreamPassThrough(s, reqCtx)
+					mcpSvc.HandleStreamPassThroughWithRevocation(s, reqCtx, func() error {
+						return n.checkCallerRevoked(reqCtx.PeerID, reqCtx.ActorNode, reqCtx.RevocationIDs)
+					})
 					return
 				}
 			}
@@ -106,9 +113,54 @@ func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext)
 
 	transport := NewStreamTransport(s)
 	ctx := context.Background()
+	if !reqCtx.EffectiveExp.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, reqCtx.EffectiveExp)
+		defer cancel()
+	}
 	if err := n.catalogServer().Run(ctx, transport); err != nil {
 		logger.Errorf("[MCP] Catalog server error on stream from %s: %v", s.Conn().RemotePeer(), err)
 	}
+}
+
+// acpStreamHandler is implemented by ACP services that serve raw bidirectional
+// /mesh/acp/1.0.0 pass-through streams (command-backed ACPService).
+type acpStreamHandler interface {
+	HandleStreamPassThrough(s network.Stream, reqCtx RequestContext, checkRevoked func() error)
+}
+
+// HandleACPStream routes an authenticated /mesh/acp/1.0.0 stream to the
+// matching local ACPService, refusing any non-ACP service type to prevent
+// protocol/type confusion.
+func (n *AgentMeshNode) HandleACPStream(s network.Stream, reqCtx RequestContext) {
+	target := reqCtx.Target
+	targetType, targetName := api.ParseServiceTarget(target)
+	if n.services == nil {
+		logger.Errorf("[ACP] Service registry is not initialized")
+		_ = s.Reset()
+		return
+	}
+	t, err := api.ParseServiceType(targetType)
+	if err != nil || t != api.ServiceType_SERVICE_TYPE_ACP || targetName == "" {
+		logger.Warnf("[ACP] Refusing non-ACP target %q from peer %s on %s", truncateForLog(target), reqCtx.PeerID, api.ACPProtocolID)
+		_ = s.Reset()
+		return
+	}
+	svc, ok := n.services.GetTyped(api.ServiceType_SERVICE_TYPE_ACP, targetName)
+	if !ok {
+		logger.Warnf("[ACP] Unknown ACP service %q requested by peer %s", truncateForLog(targetName), reqCtx.PeerID)
+		_ = s.Reset()
+		return
+	}
+	handler, ok := svc.(acpStreamHandler)
+	if !ok {
+		logger.Warnf("[ACP] Registered service %q does not accept /mesh/acp/1.0.0 streams", truncateForLog(targetName))
+		_ = s.Reset()
+		return
+	}
+	handler.HandleStreamPassThrough(s, reqCtx, func() error {
+		return n.checkCallerRevoked(reqCtx.PeerID, reqCtx.ActorNode, reqCtx.RevocationIDs)
+	})
 }
 
 func (n *AgentMeshNode) catalogServer() *mcp.Server {

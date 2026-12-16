@@ -19,20 +19,20 @@ How it works:
 
 ```text
 member     POST /mesh/<serving peer>/egress/aiplatform.googleapis.com/v1/.../gemini-2.5-flash:generateContent
-           X-Mesh-Authentication: ****** member's Biscuit>
+           X-Mesh-Authentication: Bearer <member's Biscuit>
 node       authorizes: role grants egress://aiplatform.googleapis.com, POST, this path
            POST <control plane>/sts/token            -> ES256 JWT: iss=<control plane>, sub=<member>, aud=<WIF provider>
            POST https://sts.googleapis.com/v1/token  -> federated token
            POST iamcredentials ...:generateAccessToken (impersonate) -> access token
            POST https://aiplatform.googleapis.com/v1/.../gemini-2.5-flash:generateContent
-           Authorization: ****** token>
+           Authorization: Bearer <access token>
 ```
 
 You need a control plane that Google can reach over HTTPS, at
 `/.well-known/openid-configuration` and `/jwks`. You need a node that
 serves the destination. You need a Google Cloud project where you can
 create a Workload Identity Pool and a service account. The [Cloud Run
-guide](/docs/guides/cloud-run/) gives you such a control plane.
+guide](../cloud-run/) gives you such a control plane.
 
 ## 1. Trust the control plane in Google Cloud
 
@@ -136,7 +136,7 @@ member. Address the serving node by peer ID:
 
 ```bash
 PEER=<peer id of a node that serves the destination>
-curl -sS -H "X-Mesh-Authentication: ******" -H "Content-Type: application/json" \
+curl -sS -H "X-Mesh-Authentication: Bearer $AGENTMESH_API_TOKEN" -H "Content-Type: application/json" \
   "http://127.0.0.1:8080/mesh/$PEER/egress/aiplatform.googleapis.com/v1/projects/<project>/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent" \
   -d '{"contents":[{"role":"user","parts":[{"text":"Answer with one word: what is 2+3?"}]}]}'
 ```
@@ -165,7 +165,7 @@ the member is in the audit line of the node.
 ## 4. From a sandbox
 
 An OpenShell sandbox or a Substrate actor reaches the destination through
-its edge node (see [OpenShell or Substrate](/docs/guides/openshell-and-substrate/)).
+its edge node (see [OpenShell or Substrate](../openshell-and-substrate/)).
 The enforcement point of the runtime injects the Biscuit of the member. The
 edge node forwards the request to the serving node. The allowlist of the
 runtime must permit the path `/mesh/**` on the edge node. The examples
@@ -182,4 +182,4 @@ example runs the three requests above from inside the sandbox or the actor.
 - A `TaskAuthorizationRule` on the Biscuit of the caller narrows `scopes`,
   methods and paths further. It cannot widen them.
 - The destination is one hostname. See [Egress
-  destinations](/docs/guides/egress-destinations/) for the general limits.
+  destinations](../egress-destinations/) for the general limits.

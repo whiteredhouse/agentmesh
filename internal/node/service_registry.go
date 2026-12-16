@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,7 +181,7 @@ func (r *ServiceRegistry) Register(ctx context.Context, svc Service) error {
 		return fmt.Errorf("cannot register service with unspecified type")
 	}
 	// The same check the config loader runs, for services that arrive by
-	// other routes (FFI, tests): a name carrying its own scheme, such as
+	// other routes, such as tests: a name carrying its own scheme, such as
 	// "plugin://x", would be addressed as type://plugin://x and dispatch
 	// could no longer tell which type the policy was evaluated on.
 	typeStr, err := api.ServiceTypeToString(info.Type)
@@ -246,6 +247,17 @@ func (r *ServiceRegistry) Register(ctx context.Context, svc Service) error {
 
 	r.mu.Lock()
 	replaced := r.services[info.Name]
+	if replaced != nil && replaced.Info().Type != info.Type {
+		existingType := replaced.Info().Type
+		r.mu.Unlock()
+		if !skipAnnounce && probeErr == nil {
+			r.withdraw(ctx, info.Type, info.Name)
+		}
+		if err := svc.Teardown(); err != nil {
+			logger.Errorf("[ServiceRegistry] Teardown conflicting %s: %v", info.Name, err)
+		}
+		return fmt.Errorf("service name %q is already registered as %s; a name cannot serve two types", info.Name, existingType)
+	}
 	r.services[info.Name] = svc
 	metadataChanged := !maps.Equal(r.infos[info.Name].GetMetadata(), owned.GetMetadata())
 	r.setInfoLocked(owned)
@@ -351,9 +363,7 @@ func (r *ServiceRegistry) announceServiceKeys(ctx context.Context, info *api.Ser
 			nameCtx, nameCancel := context.WithTimeout(ctx, 5*time.Second)
 			err := r.dht.Provide(nameCtx, nameKey, target)
 			nameCancel()
-			if err == nil {
-				ingressAnnounced = true
-			} else if ctx.Err() == nil {
+			if err != nil && ctx.Err() == nil {
 				serviceProvideFailuresTotal.WithLabelValues(provideFailureScopeName).Inc()
 				logger.Errorf("[ServiceRegistry] Announcing %s/%s by name: %v", info.Type, info.Name, err)
 			}
@@ -528,13 +538,15 @@ func (r *ServiceRegistry) setInfoLocked(info *api.ServiceInfo) {
 // ResolveMCPByHostPath matches an inbound Host/Authority and request path
 // against registered URL-backed MCP services using longest segment-boundary
 // path prefix matching. Returns ambiguous=true if two distinct MCP services
-// tie for the most specific match so callers fail closed.
+// tie for the most specific match or if reqPath is non-canonical / carries
+// traversal segments so callers fail closed.
 func (r *ServiceRegistry) ResolveMCPByHostPath(normHost, reqPath string) (name string, ambiguous bool) {
 	if normHost == "" {
 		return "", false
 	}
-	if reqPath == "" {
-		reqPath = "/"
+	canonicalPath, ok := canonicalizeMCPMatchPath(reqPath)
+	if !ok {
+		return "", true
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -558,7 +570,7 @@ func (r *ServiceRegistry) ResolveMCPByHostPath(normHost, reqPath string) (name s
 			continue
 		}
 		basePath := strings.TrimRight(bt.url.Path, "/")
-		if basePath != "" && reqPath != basePath && !strings.HasPrefix(reqPath, basePath+"/") {
+		if basePath != "" && canonicalPath != basePath && !strings.HasPrefix(canonicalPath, basePath+"/") {
 			continue
 		}
 		matchLen := len(basePath)
@@ -646,6 +658,9 @@ Loop:
 				// On shutdown every service fails this way, and saying so
 				// would blame backends for the node stopping.
 				if ctx.Err() == nil {
+					if obs, ok := svc.(IngressStateObserver); ok {
+						obs.SetIngressActive(false)
+					}
 					logger.Warnf("[ServiceRegistry] Withholding %s/%s from the directory: backend did not answer: %v", info.Type, info.Name, err)
 				}
 				return
@@ -669,4 +684,45 @@ Loop:
 	}
 	wg.Wait()
 	return int(withheld.Load())
+}
+
+// canonicalizeMCPMatchPath validates that reqPath is canonical and free of
+// traversal, duplicate slashes, backslashes, control characters, and encoded
+// slash/dot bypasses (R3-S08-03 / R3-C01-04). It returns the unescaped path
+// for segment-boundary prefix matching, or ("", false) when the caller must
+// fail closed.
+func canonicalizeMCPMatchPath(reqPath string) (string, bool) {
+	if reqPath == "" {
+		return "/", true
+	}
+	if !strings.HasPrefix(reqPath, "/") {
+		return "", false
+	}
+	if !isSafeRawPath(reqPath) {
+		return "", false
+	}
+	unescaped, err := url.PathUnescape(reqPath)
+	if err != nil {
+		return "", false
+	}
+	if !strings.HasPrefix(unescaped, "/") || !isSafeRawPath(unescaped) {
+		return "", false
+	}
+	return unescaped, true
+}
+
+func isSafeRawPath(p string) bool {
+	if strings.Contains(p, "//") || strings.Contains(p, `\`) || api.HasDotSegment(p) {
+		return false
+	}
+	lower := strings.ToLower(p)
+	if strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }

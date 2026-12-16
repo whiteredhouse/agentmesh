@@ -19,7 +19,8 @@ Pick the path that matches the need:
   [Diagnose The Node](#diagnose-the-node).
 - The task needs a remote tool or capability:
   [Inspect The Mesh](#inspect-the-mesh).
-- The task needs a model completion:
+- The task needs a model completion or gateway usage/provider info:
+  [Gateway Mode, Providers & Usage](#gateway-mode-providers--usage) and
   [Use Mesh Inference](#use-mesh-inference).
 - The task needs a remote A2A agent: [Call A2A Agents](#call-a2a-agents).
 
@@ -208,6 +209,44 @@ Use `call_remote_tool` with:
 
 `arguments` must be a JSON object, not a string containing JSON.
 
+## Gateway Mode, Providers & Usage
+
+When `agentmesh-node` runs in local-first or mesh gateway mode, it translates
+and meters traffic across OpenAI Chat (`/v1/chat/completions`), OpenAI Responses
+(`/v1/responses`, `/responses`), Anthropic Messages (`/v1/messages`), and Gemini
+(`/v1beta/models/*`) endpoints while enforcing strict trust-zone isolation
+(`mesh`, `public`, `both`, `offline`).
+
+Read-only MCP tools available in every session (scoped to the caller's trust zone):
+
+- `get_gateway_status`: shows the active mode, provider override, and last served backend.
+- `list_inference_providers`: lists model IDs reachable in the current trust zone.
+- `get_usage_stats`: returns token counts, latency, public USD spend, and estimated
+  avoided spend for `private` / `on-device` calls (`since`, `group_by`).
+
+Routing mode and provider switches are strictly operator-controlled over
+`operator.sock` (agents never mutate trust zones). If the user asks to switch
+mode, pin a provider, inspect full usage, or attach to a private Agent Mesh,
+show them the exact CLI command:
+
+```bash
+agentmesh-node mode mesh|public|both|offline        # Switch trust-zone mode
+agentmesh-node use <provider>[:<model>] | auto      # Pin provider/model or reset
+agentmesh-node usage [--daily|--blocks|--by model]  # Token spend & avoided spend
+agentmesh-node ui                                   # Open local web dashboard
+agentmesh-node service install|status|start|stop    # Manage OS background service (launchd/systemd/Windows)
+agentmesh-tray                                      # Launch desktop menu bar / system tray switcher
+agentmesh-node wrap -- agy|claude|codex|gemini      # Wrap a coding agent session
+agentmesh-node join <control-plane-url>             # Hot-attach running gateway to mesh
+```
+
+If this skill was installed through the portable Agent Plugins v1.0.0 package
+(`agents/plugin.json` + `agents/mcp.json`), MCP clients automatically connect
+via `agentmesh-node mcp-stdio` with zero hardcoded bearer tokens and receive
+live `notifications/tools/list_changed` updates whenever the operator switches
+between `public` and `mesh`/`both` modes (surfacing private mesh MCP tools
+immediately without restarting the agent).
+
 ## Use Mesh Inference
 
 The mesh also carries `inference://` services: OpenAI-compatible model
@@ -300,11 +339,11 @@ say which peer will receive it.
    `{}` only when the user asked to inventory the mesh or no narrower target
    exists.
 6. Call `describe_remote_tool` with
-   `{"peer_id":"...","tool_name":"service.tool"}`.
+   `{"peer_id":"...","tool_name":"mcp://<service>/<tool>"}`.
 7. Call `call_remote_tool` only when the described tool is read-only and
    low-risk, or after the user approves the exact `peer_id`, `tool_name`, side
    effects, and task-required data being sent:
-   `{"peer_id":"...","tool_name":"service.tool","arguments":{...}}`.
+   `{"peer_id":"...","tool_name":"mcp://<service>/<tool>","arguments":{...}}`.
 
 For a model completion rather than a tool, skip steps 5-7 and follow
 [Use Mesh Inference](#use-mesh-inference) instead; for an A2A agent,

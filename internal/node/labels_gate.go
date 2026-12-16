@@ -186,6 +186,24 @@ func labelGateStatus(err error, denied string) (string, int) {
 	return denied, http.StatusForbidden
 }
 
+// labelGateDenial is the text of a 403 from the label gate. It names the
+// check the provider's credential failed, read from err, rather than what
+// the caller sent: a caller that asked for labels and reached a peer whose
+// credential does not verify is told the peer is not enrolled. A label
+// failure names the caller's requirement when there was one, since the
+// requirement and the floor are checked together.
+func labelGateDenial(err error, required, floor map[string]string, service string) string {
+	switch {
+	case errors.Is(err, ErrProviderNotGranted):
+		return "Forbidden: provider is not granted " + service
+	case errors.Is(err, ErrLabelsNotSatisfied) && len(required) > 0:
+		return "Required labels not attested by provider"
+	case errors.Is(err, ErrLabelsNotSatisfied):
+		return "Forbidden: provider does not attest the egress floor"
+	}
+	return "Forbidden: destination is not an enrolled peer"
+}
+
 // authorizerLimit reports whether err is an authorizer that stopped at one
 // of its run limits before it reached a verdict, and whether that limit is
 // time, the only one that depends on load: the facts and iterations limits
@@ -235,21 +253,76 @@ func labelGateKey(peerID peer.ID, required, floor map[string]string) string {
 	return sb.String()
 }
 
-// egressFloor returns the operator's egress floor, or nil when none is
-// configured (api.Egress.RequireLabels).
+// effectiveEgressFloor merges the operator's local egress floor
+// (api.Egress.RequireLabels) with mandatory_egress_floor from both the synced
+// control-plane GatewayPolicy and the OS/MDM ManagedPolicy. Conflicting values
+// for the same key fail closed with ErrLabelsNotSatisfied.
+func (n *AgentMeshNode) effectiveEgressFloor() (map[string]string, error) {
+	if n == nil {
+		return nil, nil
+	}
+	var localFloor map[string]string
+	if n.nodeConfig != nil {
+		localFloor = n.nodeConfig.EgressRequireLabels
+	}
+	n.MeshPolicyMu.RLock()
+	var cpFloor, mdmFloor map[string]string
+	if n.gatewayPolicy != nil {
+		cpFloor = n.gatewayPolicy.GetMandatoryEgressFloor()
+	}
+	if n.managedPolicy != nil {
+		mdmFloor = n.managedPolicy.MandatoryEgressFloor
+	}
+	n.MeshPolicyMu.RUnlock()
+
+	merged, err := api.MergeLabelRequirements(localFloor, cpFloor, mdmFloor)
+	if err != nil {
+		logger.Warnw("[EgressFloor] Conflicting mandatory egress label requirements; failing closed", "error", err.Error())
+		return nil, fmt.Errorf("%w: %w", ErrLabelsNotSatisfied, err)
+	}
+	return merged, nil
+}
+
+// egressFloor returns the effective merged egress floor, or nil when none is
+// configured or when floors conflict (callers making fail-closed decisions
+// should prefer effectiveEgressFloor).
 func (n *AgentMeshNode) egressFloor() map[string]string {
-	// Nil-safe for the same reason labels() is: NewAgentMeshNode always leaves
-	// nodeConfig set, but tests build AgentMeshNode directly.
-	if n.nodeConfig == nil {
+	floor, err := n.effectiveEgressFloor()
+	if err != nil {
 		return nil
 	}
-	return n.nodeConfig.EgressRequireLabels
+	return floor
 }
 
 // VerifyPeerLabels is VerifyProvider for a peer reached for no named
 // service: its catalog, or a call that names the peer alone.
 func (n *AgentMeshNode) VerifyPeerLabels(ctx context.Context, peerID peer.ID, required map[string]string) error {
 	return n.VerifyProvider(ctx, peerID, required, "")
+}
+
+// purgeLabelGateVerdicts drops every cached label-gate verdict.
+//
+// A cached verdict is a statement about a (peer, requirement, floor, service)
+// tuple, but what makes it true also depends on state the key does not carry:
+// the publish grants in the mesh policy. When the policy changes, a verdict
+// reached under the old rules says nothing about the new ones, and leaving it
+// cached lets a caller keep reaching a provider the operator has just
+// withdrawn until labelGateTTL expires.
+//
+// peerLabelGate is assigned once during construction and only read afterwards,
+// so it needs no lock here; lru.Cache is safe for concurrent use.
+func (n *AgentMeshNode) purgeLabelGateVerdicts() {
+	if n == nil {
+		return
+	}
+	// A check still running under the previous policy is decided again
+	// (agentiscale fork).
+	n.MeshPolicyMu.Lock()
+	n.peerLabelGateGen.Add(1)
+	n.MeshPolicyMu.Unlock()
+	if n.peerLabelGate != nil {
+		n.peerLabelGate.Purge()
+	}
 }
 
 // VerifyProvider ensures the peer is a provider this node may send a request
@@ -264,7 +337,10 @@ func (n *AgentMeshNode) VerifyPeerLabels(ctx context.Context, peerID peer.ID, re
 // still held to the floor — the whole point of a floor is that the party being
 // constrained does not get to opt out of it by saying nothing.
 func (n *AgentMeshNode) VerifyProvider(ctx context.Context, peerID peer.ID, required map[string]string, service string) error {
-	floor := n.egressFloor()
+	floor, err := n.effectiveEgressFloor()
+	if err != nil {
+		return err
+	}
 	// No early return for an empty requirement: with nothing to attest this
 	// still verifies that the peer holds a control-plane-signed biscuit bound
 	// to it, which is what makes a discovered peer a provider at all.
@@ -346,7 +422,10 @@ func (n *AgentMeshNode) checkPeerLabels(providerBiscuit []byte, peerID peer.ID, 
 // operator's egress floor and, for a named service, the publish grant
 // against its attested facts.
 func (n *AgentMeshNode) checkProvider(providerBiscuit []byte, peerID peer.ID, required map[string]string, service string) error {
-	floor := n.egressFloor()
+	floor, err := n.effectiveEgressFloor()
+	if err != nil {
+		return err
+	}
 	if len(providerBiscuit) == 0 {
 		return fmt.Errorf("provider %s returned no identity biscuit; not an enrolled peer (required labels %v, egress floor %v)", peerID, required, floor)
 	}
@@ -364,6 +443,10 @@ func (n *AgentMeshNode) checkProvider(providerBiscuit []byte, peerID peer.ID, re
 	b, key, err := identity.VerifyBiscuitAndGetKey(providerBiscuit, peerID, trustedKeys, n.BiscuitTimeout)
 	if err != nil {
 		return fmt.Errorf("provider %s biscuit verification failed: %w", peerID, err)
+	}
+	if n.IsBiscuitRevoked(b) {
+		logger.Warnw("Rejecting provider with revoked biscuit", "peer_id", peerID.String())
+		return fmt.Errorf("provider %s biscuit is revoked", peerID)
 	}
 	// Only nodes host services. A router's or an admin's biscuit is a valid
 	// mesh identity but not a provider, and must not be dialled as one.
@@ -496,7 +579,7 @@ func labelGateDialContext(ctx context.Context) context.Context {
 // It preserves the PeerID authenticated by the libp2p stream separately from
 // the requested target so callers can fail closed on any binding mismatch.
 func (n *AgentMeshNode) fetchPeerBiscuitEvidence(ctx context.Context, peerID peer.ID) (peerBiscuitObservation, error) {
-	ourBiscuit := n.GetIdentity()
+	ourBiscuit := n.GetSealedIdentity()
 	if ourBiscuit == nil {
 		return peerBiscuitObservation{}, fmt.Errorf("missing node identity")
 	}

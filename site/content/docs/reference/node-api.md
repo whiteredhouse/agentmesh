@@ -21,11 +21,15 @@ served on the same listeners.
 
 The bearer `<token>` accepted by `agentmesh-node` can be:
 
-1. **The node's static API token** (`--api-token-path` or `AGENTMESH_API_TOKEN`),
+1. **An ephemeral wrap session token** (`amw_llm_*` for LLM and MCP routes;
+   `amw_proxy_*` for HTTP/HTTPS `CONNECT` proxy routes only), minted by
+   `agentmesh-node wrap` over `operator.sock` and revoked automatically on
+   process exit. Proxy tokens are strictly rejected on LLM, MCP, and UI routes.
+2. **The node's static API token** (`--api-token-path` or `AGENTMESH_API_TOKEN`),
    which exercises the node's own enrolled credential.
-2. **An Agent Mesh Biscuit** (a Member Biscuit, a Delegated Session Biscuit, or a
+3. **An Agent Mesh Biscuit** (a Member Biscuit, a Delegated Session Biscuit, or a
    task-attenuated Biscuit with `tar_block` blocks), base64-encoded.
-3. **An external platform JWT** (an OIDC ID token, Kubernetes projected service
+4. **An external platform JWT** (an OIDC ID token, Kubernetes projected service
    account token, or SPIFFE JWT-SVID). On `/mcp`, `/v1/*`, `/mesh/*` (via
    `X-Mesh-Authentication`), and `/egress/*`, `agentmesh-node` exchanges the JWT via
    the control plane's stateless `POST /token/exchange` endpoint (cached until
@@ -46,15 +50,21 @@ Authorization Server.
 | Route | Auth | Purpose |
 |---|---|---|
 | `GET /healthz` | none | `200` while the process is up. |
-| `GET /readyz` | none | `200` once the node is connected to the mesh, that is, holds an authenticated connection to a router. Until then `/readyz`, `/mcp`, `/v1/*`, `/mesh/service/discover`, `/mesh/{peer-id}/...` and `/mesh/peer/*` answer `503`. Every other route answers while the node is disconnected. |
+| `GET /readyz` | none | In mesh-only mode, `200` once connected to a router (until then `/readyz`, `/mcp`, `/v1/*`, `/mesh/service/discover`, `/mesh/{peer-id}/...`, and `/mesh/peer/*` answer `503`). In local-first gateway mode (`--gateway` or `gateway.enabled: true`), `/readyz` returns `200` unless the active mode is `mesh` without a router connection, and `/v1/*` and `/mcp` remain available locally. |
 | `GET /.well-known/oauth-protected-resource` | none | RFC 9728 OAuth 2.1 Protected Resource Metadata naming the Agent Mesh control plane in `authorization_servers`. |
 | `GET /.well-known/oauth-authorization-server` | none | RFC 8414 metadata for this node's token endpoint: the grant types and client authentication methods it accepts. |
 | `POST /oauth/token` | token or client assertion | Token endpoint: RFC 8693 token exchange, RFC 7523 client assertion and JWT authorization grants. Every grant returns a Delegated or Task-Attenuated Biscuit. See [Token endpoint (`/oauth/token`)](#token-endpoint-oauthtoken-and-revocation-oauthrevoke). |
 | `POST /oauth/revoke` | token, or none when the Biscuit verifies | RFC 7009 Token Revocation: revokes a task Biscuit in this node's local revocation cache. |
 | `GET /metrics` | token | Prometheus metrics (`agentmesh_node_*`). |
 | `POST /mcp` | token | The MCP server (Streamable HTTP, sessionless: no `Mcp-Session-Id`, `GET` answers `405`). |
-| `GET /v1/models` | token | Models served by every reachable inference provider. |
-| `POST /v1/chat/completions`, `POST /v1/completions` | token | OpenAI-compatible inference, routed to a provider of the requested model. |
+| `GET /v1/models` | token | Models visible in the caller's active trust zone across mesh and configured gateway providers. |
+| `POST /v1/chat/completions`, `POST /v1/completions` | token | OpenAI Chat Completions inference (native passthrough or cross-dialect translation). |
+| `POST /v1/responses`, `POST /responses` | token | OpenAI Responses API inference (Codex CLI and Responses SDKs). |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | token | Anthropic Messages API inference and token counting (Claude Code and Anthropic SDKs). |
+| `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` | token | Google Gemini API inference (Gemini CLI and Google GenAI SDKs). |
+| `GET /gateway/session-status` | token | Read-only `GatewayStatusResponse` scoped to the caller's wrap session and active trust zone (used by wrapped helpers such as Claude Code `statusLine`). |
+| `GET /gateway/session-stats` | token | Read-only `GatewayStatsResponse` scoped to the caller's wrap session and active trust zone. |
+| `GET /ui`, `POST /ui/api/*` | operator cookie + CSRF | Local embedded gateway dashboard. Authenticated only via an `HttpOnly; SameSite=Strict` cookie minted over `operator.sock` (`agentmesh-node ui`). Rejects non-loopback `Host` headers on loopback listeners. |
 | `GET /mesh/service/discover` | token | Discover services on the mesh. |
 | `ANY /mesh/{peer-id}/{type}/{name}[/{path}]` | token | Reverse proxy to one service on one peer. |
 | `ANY /egress/{destination}[/{path}]` | token | HTTP proxy to an external destination assigned to this node. See [Egress](#egress). |
@@ -136,12 +146,16 @@ On the local API listeners, `agentmesh-node` serves:
   service is taken from `X-Mesh-Target-Service` or from the `/mesh/<peer>/<type>/<name>`
   request path. On `OK`, the response strips any caller-supplied `X-Mesh-*` and
   `X-Peer-Id` headers (`headers_to_remove` on gRPC) and stamps verified
-  `X-Mesh-Biscuit`, `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Claims`,
+  `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Claims`,
   `X-Mesh-Labels`, `X-Mesh-Actor-Node`, `X-Mesh-Origin: mesh-gateway`, and, when the token is
   task-attenuated, `X-Mesh-Task` (the last `TaskAuthorizationRule` as protojson)
-  and `X-Mesh-Task-Id`. For an `egress://` target with a configured credential
-  broker it also carries the brokered `Authorization` header for the upstream,
-  but only to a gateway on a trusted transport (see below).
+  and `X-Mesh-Task-Id`. For mesh-routed targets (`/mesh/...`, `inference://`,
+  and remote `mcp://`/`a2a://`/`acp://`/`egress://` services not hosted locally
+  on this node), it also stamps a sealed `X-Mesh-Biscuit`; for local
+  `mcp://`/`a2a://`/`acp://` backends and local `egress://` targets hosted on
+  this node it strips caller auth and omits `X-Mesh-Biscuit` (and for local
+  `egress://` with a configured credential broker it injects the brokered
+  `Authorization` header), only to a gateway on a trusted transport (see below).
 - **Envoy gRPC `envoy.service.ext_proc.v3.ExternalProcessor/Process`**: the
   body-aware gateway processor. It inspects JSON-RPC bodies on MCP `tools/call`
   requests to enforce `operation.allowed_tools` in `TaskAuthorizationRule`
@@ -167,9 +181,11 @@ header; the node ignores an `X-Mesh-Mcp-Tool` header. To enforce
   MCP service from a credential that has `operation.allowed_tools`. A `GET`
   or a `DELETE` carries no call and is decided for the service alone.
 
-These endpoints do not require the node's API token, so an application on the
-same host can call them too. The node returns the upstream credential only
-when the transport authenticates the caller as the gateway:
+These endpoints do not require the node's API token, so an unwrapped
+application on the same host can call them too; wrapped coding agents
+(`agentmesh-node wrap`) are explicitly blocked from Envoy `ext_authz` /
+`ext_proc` routes on `agentmesh.sock`. The node returns the upstream credential
+only when the transport authenticates the caller as the gateway:
 
 - the Unix socket (`--socket-path`), or
 - the TCP listener with TLS and a verified client certificate (`--tls-cert`,
@@ -202,7 +218,7 @@ among them.
 
 | Parameter | Meaning |
 |---|---|
-| `type` | Optional filter: `mcp`, `inference`, `a2a`. |
+| `type` | Optional filter: `mcp`, `inference`, `a2a`, `egress`, `acp`. |
 
 Services this node publishes.
 
@@ -210,7 +226,7 @@ Services this node publishes.
 
 | Parameter | Meaning |
 |---|---|
-| `type` | Required: `mcp`, `inference` or `a2a`. |
+| `type` | Required: `mcp`, `inference`, `a2a`, `egress` or `acp`. |
 | `name` | Optional service name. Omit to list every reachable service of the type. |
 | `limit`, `offset` | Pagination. Defaults are 20 and 0. |
 
@@ -227,12 +243,28 @@ HTTP and not with `call_remote_tool`.
 | `peer_id` | Restrict the search to one peer. |
 | `service_name` | Restrict the search to one service, bare (`code-reviewer`) or namespaced (`mcp://code-reviewer`). |
 | `tool_name` | Exact tool name to locate across the mesh (`review_pr`). |
-| `intent` | Accepted and ignored. Reserved for later use. |
+| `intent` | Rank results by words in service/tool names and descriptions. Ignored when `tool_name` is set. |
 
 Returns one row per tool with `peer_id`, `tool_name` (namespaced as
 `mcp://service/tool`) and `description`. A peer that could not be
 queried appears as a row with an `error` field. The call itself does not
 fail.
+
+Intent ranking is lexical: it counts distinct matching words, preferring name
+matches when coverage is equal. Matching ignores case, splits punctuation
+(including underscores and hyphens), and skips common English function words.
+It does not infer synonyms. Ties sort by namespaced tool name, then peer ID.
+Nonmatching tools remain after matching tools; error rows remain last. An empty
+or function-word-only intent preserves the unranked catalogue order. Peer and
+service filters and authorization apply before ranking.
+
+For example, `{"intent":"review pull request","service_name":"code-reviewer"}`
+puts `review_pr` ("Review a pull request", three matching words) ahead of
+`review_changes` ("Inspect modifications", one matching word in its name),
+followed by an unrelated `add_comment` tool. Repeating a word does not increase
+its coverage. If no tool matches, all authorized tools are still returned in
+tool-name/peer-ID order.
+Use `tool_name` for exact lookups.
 
 ### `describe_remote_tool`
 
@@ -257,6 +289,22 @@ Delegated or Task-Attenuated Biscuit, `agentmesh-node` forwards that Biscuit on 
 mesh stream so the provider enforces the caller's roles and `tar_block` tool
 restrictions. A policy denial comes back as a tool error that the caller can
 read, not as a transport failure.
+
+### Read-only gateway MCP tools
+
+In gateway mode, `/mcp` always exposes three read-only, trust-zone-scoped
+observability tools (and hides the six remote mesh tools above whenever the
+caller's session is in `public` or `offline` mode):
+
+- **`get_gateway_status`**: returns `GatewayStatusResponse` (active trust-zone
+  mode, pinned provider/model, last served backend, and visible providers;
+  private peer IDs and control-plane URL are stripped in `public`/`offline`
+  modes).
+- **`list_inference_providers`**: returns model IDs reachable in the caller's
+  trust zone.
+- **`get_usage_stats`**: accepts optional `since` (default `"24h"`) and
+  `group_by` (`provider`, `model`, `zone`, `daily`, `blocks`) and returns
+  `GatewayStatsResponse` scoped to the caller's session and trust zone.
 
 ### When the node has no credential
 
@@ -367,6 +415,19 @@ that is not the token is the backend's credential, and the node forwards
 it. Streaming responses are passed through. One provider can also be
 addressed directly, at `/mesh/<peer-id>/inference/<name>/v1/chat/completions`.
 
+### Usage metering
+
+For inference services backed by a shared upstream, the provider node meters usage per authenticated caller peer ID and service name on `/metrics`:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `agentmesh_node_inference_requests_total` | `peer_id`, `service` | Total inference requests served by this node. |
+| `agentmesh_node_inference_request_bytes_total` | `peer_id`, `service` | Request body bytes received from the caller. |
+| `agentmesh_node_inference_response_bytes_total` | `peer_id`, `service` | Response body bytes sent to the caller, including streamed SSE chunks. |
+| `agentmesh_node_inference_tokens_total` | `peer_id`, `service`, `model`, `token_type` | Prompt and completion tokens (`token_type="prompt"` or `"completion"`) reported by the upstream provider. |
+
+Attribution uses the transport-authenticated caller's peer ID (or `"unknown"` when caller identity cannot be verified). Request and response payloads (prompts, completions, tool arguments) are never recorded. Discovery probes (`GET /v1/models`) are excluded from these metrics so that request and byte counters strictly reflect actual inference invocations.
+
 ## Egress
 
 `/egress/<destination>/<path>` reaches an external HTTP destination that the
@@ -425,6 +486,37 @@ credential verified under), `roles`, `labels`, `expire_time`,
 `revocation_ids` and `check_time`. Both refuse plain TCP. They are reachable
 only over the Unix socket or over an mTLS-verified connection, because this
 material is meant for the node's owner and for auditors, not for agents.
+
+## Operator socket (`operator.sock`)
+
+Mutating gateway controls are served exclusively on the operator-only Unix
+domain socket (`--operator-socket-path`, default `<data-dir>/operator.sock`,
+mode `0600`) and are never mounted on TCP. Every connection is verified against
+the daemon owner's UID/SID and process ancestry tree (`SO_PEERCRED` on Linux,
+`LOCAL_PEERPID` on macOS, `SIO_AF_UNIX_GETPEERPID` + Toolhelp snapshot on
+Windows) so wrapped coding agents and their child processes
+are rejected with `403`. All request and response payloads use strict protojson
+of the messages in `api/agentmesh.proto`.
+
+| Route | Request / Response | Purpose |
+|---|---|---|
+| `GET /gateway/status` | `GatewayStatusResponse` | Active mode, effective policy, mesh status, providers, and active wrap sessions. |
+| `POST /gateway/route` | `SetGatewayRouteRequest` → `GatewayStatusResponse` | Switch mode, `both` preference, or provider/model pin (globally or per `session_id`). |
+| `GET /gateway/stats` | `GatewayStatsResponse` | Query local usage ledger (`?since=&group_by=&zone=&session=`). |
+| `GET /gateway/events` | `GatewayRecentEventsResponse` | Recent metered gateway request events (`?limit=&zone=`). |
+| `POST /gateway/usage/reset` | `204 No Content` | Clear local SQLite usage history. |
+| `POST /gateway/mesh/attach` | `GatewayMeshAttachRequest` → `GatewayStatusResponse` | Hot-attach a live mesh session into the running gateway daemon. |
+| `POST /gateway/mesh/detach` | `GatewayStatusResponse` | Detach the mesh session while keeping local/public routing running. |
+| `POST /gateway/sessions` | `CreateWrapSessionRequest` → `CreateWrapSessionResponse` | Mint ephemeral `amw_llm_*` (and optional `amw_proxy_*`) wrap session tokens. |
+| `POST /gateway/sessions/{id}/pid` | `BindWrapSessionPIDRequest` (`pid`) → `204 No Content` | Register wrapped child PID for operator-socket ancestry blocking. |
+| `GET /gateway/sessions/{id}/hold` | streaming `text/plain` | Crash-proof control pipe: closing this connection immediately revokes the session. |
+| `DELETE /gateway/sessions/{id}` | `204 No Content` | Revoke a wrap session immediately. |
+| `POST /gateway/ui-session` | `GatewayUISessionResponse` | Mint a short-lived operator token and `/ui` URL. |
+| `GET /acp/status` | `ACPStatusResponse` | Active ACP services, detected coding agents, and supervised sessions. |
+| `POST /acp/pair` | `ACPPairRequest` → `ACPPairResponse` | Mint a browser/phone pairing deep link (and optional single-use pair code) for an ACP service. |
+| `POST /acp/serve` | `ACPServeRequest` → `ACPServeResponse` | Register an ad-hoc directory-scoped ACP supervisor service on the mesh. |
+| `GET /acp/serve/{name}/hold` | streaming `text/plain` | Crash-proof control pipe: closing this connection unregisters the ad-hoc ACP service. |
+| `DELETE /acp/serve/{name}` | `204 No Content` | Unregister an ad-hoc ACP supervisor service immediately. |
 
 ## Debug
 

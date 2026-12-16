@@ -15,6 +15,7 @@
 package node
 
 import (
+	"github.com/google/agentmesh/api"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -28,7 +29,7 @@ var (
 	egressDecisionsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agentmesh_node_egress_decisions_total",
-			Help: "Requests for egress destinations this node serves, by destination and outcome (allow, deny, not_assigned, credential_unavailable)",
+			Help: "Requests for egress destinations this node serves, by destination and outcome (allow, deny, inspection_blocked, inspection_unavailable, not_assigned, credential_unavailable, signing_failed, transform_failed)",
 		},
 		[]string{"destination", "outcome"},
 	)
@@ -40,17 +41,54 @@ var (
 		},
 		[]string{"outcome"},
 	)
+
+	nodeStaticIngressDocuments = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "agentmesh_node_static_ingress_documents",
+			Help: "Number of statically registered read-only ingress documents currently held by this node",
+		},
+	)
 )
 
 const (
-	egressOutcomeAllow                 = "allow"
-	egressOutcomeDeny                  = "deny"
+	egressDestinationUnknown = "unknown"
+
+	egressOutcomeAllow = "allow"
+	egressOutcomeDeny  = "deny"
+	// egressOutcomeInspectionBlocked is a verdict: an inspector read the
+	// request or the upstream response and refused it. It is the outcome an
+	// operator who configured inspection is looking for, so it is counted
+	// separately from deny, which is a policy decision taken before any
+	// inspector ran.
+	egressOutcomeInspectionBlocked = "inspection_blocked"
+	// egressOutcomeInspectionUnavailable is an inspector that could not answer
+	// on a destination configured to fail closed. The request is refused
+	// without a verdict, so it belongs with the other infrastructure failures
+	// below rather than with inspection_blocked.
+	egressOutcomeInspectionUnavailable = "inspection_unavailable"
 	egressOutcomeNotAssigned           = "not_assigned"
 	egressOutcomeCredentialUnavailable = "credential_unavailable"
+	egressOutcomeSigningFailed         = "signing_failed"
+	egressOutcomeTransformFailed       = "transform_failed"
 )
 
 func recordEgressDecision(destination, outcome string) {
+	if destination == "" {
+		destination = egressDestinationUnknown
+	}
 	egressDecisionsTotal.WithLabelValues(destination, outcome).Inc()
+}
+
+// egressMetricDestination returns host only when it is an egress destination
+// currently assigned to n, bucketing arbitrary/unassigned caller-supplied hosts
+// to "unknown" so Prometheus series stay bounded by the node's policy document.
+func egressMetricDestination(n *AgentMeshNode, host string) string {
+	if n != nil && n.services != nil && host != "" {
+		if _, ok := n.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, host); ok {
+			return host
+		}
+	}
+	return egressDestinationUnknown
 }
 
 func recordEgressAssignment(outcome string, count int) {

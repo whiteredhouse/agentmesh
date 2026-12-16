@@ -7,8 +7,10 @@ aliases:
 ---
 
 `agentmesh-node.yaml` declares what a node is (labels), what it publishes
-(services), what it requires from callers (attenuation) and what it requires
-from providers (egress). Both `agentmesh-node join` and `agentmesh-node run` read it from
+(services), what it requires from callers (attenuation), what it requires
+from providers (egress), how its local multi-protocol LLM gateway routes
+requests (`gateway`, `workspaces`), and how its local ACP coding-agent
+supervisor runs (`acp`). Both `agentmesh-node join` and `agentmesh-node run` read it from
 `--config`, by default `./agentmesh-node.yaml`. A missing file means an empty
 configuration. Unknown keys are an error, because a typo under `attenuation`
 would otherwise weaken the node without notice.
@@ -78,7 +80,7 @@ A list. Each entry has these keys:
 
 | Key | Required | Meaning |
 |---|---|---|
-| `type` | yes | `mcp`, `inference` or `a2a`. `egress` is refused here: a destination outside the mesh is assigned to nodes by the control plane, in the [egress section](../policy/#egress-destinations) of the mesh policy. |
+| `type` | yes | `mcp`, `inference`, `a2a`, or `acp`. `acp` services cannot set `ingress:` (they are private to the mesh) and are typically managed via the top-level [`acp`](#acp) block or `agentmesh-node acp serve`. `egress` is refused here: a destination outside the mesh is assigned to nodes by the control plane, in the [egress section](../policy/#egress-destinations) of the mesh policy. |
 | `name` | yes | Dot-separated labels, each 1 to 63 characters of `[a-zA-Z0-9_-]` with no leading `-` (`db-reader`, `build.runner`). The node checks the name as a [service pattern](../policy/#service-patterns), so a wildcard form or a `/path` suffix passes too. A name serves one type. The node refuses a second type under the same name. A later entry with the same name and type replaces the earlier one. Policy grants refer to `type://name`. |
 | `description` | no | Shown in discovery results and in the console. |
 | `target_url` | `mcp`: this or `command`; `inference` and `a2a`: yes | Backend URL that the node proxies to. Embedded credentials (`http://user:pass@`) are refused. |
@@ -145,9 +147,6 @@ Facts available:
 The dialect has no `!=`; write a negation with `!`, as in
 `deny if method($m), !($m == "GET")`.
 
-The mobile app has the same three lists in its settings, with the same
-syntax and the same errors.
-
 ## `egress`
 
 | Key | Meaning |
@@ -160,6 +159,107 @@ It can add requirements but cannot remove or relax the floor. A floor that
 names a label which no provider carries makes the node unable to reach any
 provider, which can serve as an egress kill switch. Omit the block for no
 floor.
+
+## `gateway`
+
+Configures the local-first multi-protocol LLM gateway, outbound provider
+catalog, usage ledger, and cooperative `HTTP_PROXY` egress filter. See the
+[Local-first LLM gateway guide](../../guides/llm-gateway/) for examples.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Start gateway mode without requiring `--gateway` on `agentmesh-node run`. |
+| `mode` | `public` (detached) / `mesh` (attached) | Default trust-zone mode: `mesh`, `public`, `both`, or `offline` (accepts aliases such as `private`, `enterprise`, `work`, `personal`, `hybrid`, `airgap`). |
+| `preference` | `mesh-first` | Routing order when `mode` is `both`: `mesh-first` or `public-first`. |
+| `default_provider` | | Optional fallback provider name when a model prefix is omitted. |
+| `max_body_mib` | `32` | Maximum LLM request body size in MiB. |
+| `providers` | auto-detected presets | List of outbound LLM providers (see below). |
+| `usage` | enabled, 30d retention | Controls local SQLite ledger (`disabled`, `retention_days`, custom `pricing` map of `input_per_million` / `output_per_million` / `cache_read_per_million` / `cache_write_per_million`, and private-only `otlp: {endpoint, headers_path, headers, ca_cert_path}`). |
+| `egress_proxy` | disabled | Controls `--proxy-all` cooperative HTTP/HTTPS proxy in `public` / `both` modes (`enabled`, `allow_hosts`, `audit_only`). In `mesh` mode, control-plane `egress://` policy governs exclusively. |
+
+Each entry in `gateway.providers` accepts:
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | Unique provider name (no `/`, `:`, whitespace; `mesh` and `auto` are reserved). |
+| `protocol` | yes | Upstream wire dialect: `openai-chat`, `openai-responses`, `anthropic`, or `gemini`. |
+| `backend` | no (`direct`) | Transport/auth backend: `direct`, `vertex` (`gemini`/`anthropic`), `bedrock` (`anthropic`), or `azure` (`openai-chat`/`openai-responses`). |
+| `trust_zone` | inferred | `private`, `public`, or `on-device`. Defaults to `on-device` for loopback URLs, `private` for `vertex`/`bedrock`/`azure`, and `public` otherwise. |
+| `base_url` | for `direct` / `azure` | HTTP(S) base URL without inline credentials. |
+| `auth` | no | `api_key`, `passthrough` (public mode only), `adc`, `aws_default`, `border_jwt` (`vertex` backend only; exchanges via an assigned `egress://` `oidc_federation` broker), or `none`. |
+| `api_key_path`, `api_key_env` | no | File path or environment variable name holding the provider API key (never inline). |
+| `project`, `location` | for `vertex` | Google Cloud project and region (for example `us-central1`). |
+| `aws_region`, `aws_profile` | for `bedrock` | AWS region and optional shared config profile. |
+| `azure_api_version` | for `azure` | Azure OpenAI `api-version` query parameter. |
+| `models`, `model_aliases`, `default_model`, `discover_models` | no | Explicit model list, alias map, fallback model, and optional `/v1/models` or Ollama `/api/tags` discovery. |
+| `allow_public_fallback` | `false` | Reserved; private requests never silently fail over to public providers. |
+| `labels` | no | Optional key/value metadata labels validated with the same rules as node labels. |
+
+## `workspaces`
+
+A list of directory-to-mode rules evaluated by `agentmesh-node wrap` against
+the current working directory (most specific matching rule wins). Workspace
+rules live in operator config or OS managed policy, never inside untrusted
+repositories.
+
+```yaml
+workspaces:
+  - path: "~/work/**"
+    mode: mesh
+  - path: "~/oss/**"
+    mode: public
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `path` | yes | Directory path or `/**` subtree glob (`~/` expands against the user's home directory). |
+| `mode` | yes | Default trust-zone mode for sessions launched inside this directory (`mesh`, `public`, `both`, `offline`). |
+| `preference` | no | Optional `mesh-first` or `public-first` preference for `both` mode. |
+| `mesh` | no | Optional expected control-plane host. |
+
+## `acp`
+
+Configures the built-in Agent Client Protocol (ACP) coding-agent supervisor
+hosted inside `agentmesh-node`. Deny by default: `allowed_roots` must list at
+least one workspace directory whenever `enabled: true`. See the
+[Remote coding agents (ACP) guide](../../guides/acp/).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Start the daemon-mode ACP supervisor on `agentmesh-node run`. |
+| `service_name` | sanitized hostname (fallback `devbox`) | Service name advertised on the mesh as `acp://<service_name>`. |
+| `allowed_roots` | none (required when `enabled: true`) | Explicit list of workspace directories remote sessions may spawn inside. |
+| `allowed_principals` | owner identity only | Optional list of prefixed principals (`email:`, `user:`, `group:`, `idp_role:`, or `node:`) allowed to steer sessions. |
+| `require_pair_code` | `false` | Require a single-use pairing code (`agentmesh-node pair`) before a peer may attach. |
+| `default_gateway_mode` | daemon mode | Default and ceiling gateway trust-zone mode for supervised sessions (`mesh`, `public`, `both`, `offline`). |
+| `allow_remote_mcp_tools` | `false` | Expose remote mesh MCP tools (`call_remote_tool`) to supervised child agents instead of read-only local gateway status/usage tools only. |
+| `webapp_url` | `<control-plane>/node/` | Base web app URL encoded into pairing QR codes and deep links (HTTPS, or loopback HTTP for local testing; no inline credentials). |
+| `auto_detect_agents` | `true` | Auto-detect installed coding-agent binaries (`agy`, `claude-agent-acp`, `codex-acp`, `gemini`) on `PATH`. |
+| `agents` | none | Custom or overridden coding-agent definitions: each entry takes `id` (`^[a-z0-9][a-z0-9._-]{0,31}$`), optional `name`, required `command` (argv list), and optional `env` map. |
+| `max_sessions` | `8` | Maximum concurrent supervised ACP sessions (`0` uses default). |
+| `max_events_per_session` | `5000` | Maximum buffered SSE replay events retained per session in `acp.db` (`0` uses default). |
+| `notifications` | disabled | Strictly content-free permission wake-up push settings: `ntfy_url`, `ntfy_token_path`, `webhook_url`, `webhook_token_path` (HTTPS or loopback HTTP; tokens read from files only, never inline), and `min_interval` (default `30s`). |
+
+## OS managed policy (`managed-policy.yaml`)
+
+If `/etc/agentmesh/managed-policy.yaml` (Unix, root-owned) or
+`%ProgramData%\agentmesh\managed-policy.yaml` (Windows, owned by Administrators /
+SYSTEM / TrustedInstaller with reparse points rejected) exists via MDM,
+`agentmesh-node` loads it automatically at startup with strict YAML decoding
+and merges it with any control-plane `GatewayPolicy` using **strictest-wins**
+semantics:
+
+| Key | Meaning |
+|---|---|
+| `version` | Optional schema version (`v1alpha1`). |
+| `control_plane_url` | Organization control-plane URL. |
+| `locked_mode` | Hard ceiling on allowed gateway modes (for example `mesh` forbids `public` and `both`; `offline` permits `offline` only). |
+| `allowed_modes` | Explicit allowlist of permitted gateway modes. |
+| `forbid_static_local_api_keys` | Rejects direct static API keys on managed endpoints. |
+| `forbid_mesh_detach` | Refuses `agentmesh-node detach`. |
+| `require_inspected_inference` | Forces private inference through attested mesh peers. |
+| `mandatory_egress_floor` | Map of `key: value` labels AND-merged with local `egress.require_labels`. |
+| `workspaces` | Mandatory workspace routing rules merged ahead of user rules. |
 
 ## Kubernetes
 

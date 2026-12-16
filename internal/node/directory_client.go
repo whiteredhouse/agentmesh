@@ -136,6 +136,105 @@ func (d *routerDirectory) ProvideWithIngress(ctx context.Context, key []byte, se
 	return nil
 }
 
+// documentDirectoryProvider is an optional Directory extension supported by
+// routerDirectory for attaching signed read-only ingress documents to a PeerKey
+// announcement.
+type documentDirectoryProvider interface {
+	ProvideWithDocuments(ctx context.Context, key []byte, docs *api.SignedIngressDocuments) error
+}
+
+// documentDirectoryLookup is an optional Directory extension for fetching and
+// offline-verifying another peer's signed ingress documents via FindPeer.
+type documentDirectoryLookup interface {
+	FindPeerDocuments(ctx context.Context, p peer.ID) (*api.IngressDocumentBundle, error)
+}
+
+func (d *routerDirectory) ProvideWithDocuments(ctx context.Context, key []byte, docs *api.SignedIngressDocuments) error {
+	addrs := d.addrs()
+	if len(addrs) > api.DirectoryMaxAddrs {
+		addrs = addrs[:api.DirectoryMaxAddrs]
+	}
+	rec := &api.DirectoryProvide{
+		Key:       key,
+		Addrs:     make([]string, 0, len(addrs)),
+		Documents: api.CloneSignedIngressDocuments(docs),
+	}
+	for _, a := range addrs {
+		rec.Addrs = append(rec.Addrs, a.String())
+	}
+	if _, err := d.request(ctx, directoryOpProvide, &api.DirectoryRequest{Request: &api.DirectoryRequest_Provide{Provide: rec}}); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.announced = addrs
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *routerDirectory) FindPeerDocuments(ctx context.Context, p peer.ID) (*api.IngressDocumentBundle, error) {
+	start := time.Now()
+	defer func() {
+		directoryRequestSeconds.WithLabelValues(directoryOpFindPeer).Observe(time.Since(start).Seconds())
+	}()
+
+	req := &api.DirectoryRequest{Request: &api.DirectoryRequest_FindPeer{
+		FindPeer: &api.DirectoryFindPeer{PeerId: p.String()},
+	}}
+	data, err := proto.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	routers := d.routers()
+	if len(routers) == 0 {
+		directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultFailed).Inc()
+		logger.Warnf("[Directory] %s (documents): %v", directoryOpFindPeer, errNoDirectoryRouter)
+		return nil, errNoDirectoryRouter
+	}
+
+	var (
+		bestBundle *api.IngressDocumentBundle
+		sawAnswer  bool
+		lastErr    error
+	)
+	now := time.Now()
+	for _, router := range routers {
+		resp, askErr := d.ask(ctx, router, data)
+		if askErr != nil {
+			lastErr = askErr
+			logger.Warnf("[Directory] %s (documents for %s) through router %s failed: %v", directoryOpFindPeer, p, router, askErr)
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		sawAnswer = true
+		if resp.GetPeer() == nil || resp.GetPeer().GetDocuments() == nil {
+			// Continue asking remaining attached routers: a router holding p locally
+			// may not hold its documents if another router is closer to PeerKey(p).
+			continue
+		}
+		bundle, verifyErr := api.VerifySignedIngressDocuments(p, resp.GetPeer().GetDocuments(), now)
+		if verifyErr != nil {
+			logger.Warnf("[Directory] Dropping unverified ingress documents for %s from router %s: %v", p, router, verifyErr)
+			lastErr = verifyErr
+			continue
+		}
+		if bestBundle == nil || bundle.GetSignTime().AsTime().After(bestBundle.GetSignTime().AsTime()) {
+			bestBundle = bundle
+		}
+	}
+	if bestBundle != nil {
+		directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultOK).Inc()
+		return bestBundle, nil
+	}
+	if sawAnswer {
+		directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultEmpty).Inc()
+		return nil, routing.ErrNotFound
+	}
+	directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultFailed).Inc()
+	return nil, fmt.Errorf("%s (documents): no attached router answered: %w", directoryOpFindPeer, lastErr)
+}
+
 func (d *routerDirectory) Withdraw(ctx context.Context, key []byte) error {
 	_, err := d.request(ctx, directoryOpWithdraw, &api.DirectoryRequest{Request: &api.DirectoryRequest_Withdraw{Withdraw: &api.DirectoryWithdraw{Key: key}}})
 	return err

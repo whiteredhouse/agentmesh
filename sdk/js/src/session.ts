@@ -19,42 +19,26 @@ import { TopicValidatorResult } from "@libp2p/gossipsub";
 import { peerIdFromString } from "@libp2p/peer-id";
 import { isMultiaddr, multiaddr, type Multiaddr } from "@multiformats/multiaddr";
 import {
-  AUTH_HANDLER_OPTIONS,
-  AUTH_PROTOCOL,
   GOAWAY_PROTOCOL,
   ROUTER_SHUN_DURATION_MS,
   authenticateWithPeer,
-  authStreamHandler,
   goAwayReasonName,
   goAwayStreamHandler,
 } from "./auth.ts";
-import { ROLE_ROUTER, attenuateBiscuit, requirePublish, requireRole, sealBiscuit, type VerifiedBiscuit } from "./biscuit.ts";
+import { normalizeACPServiceTarget, openACPStream, type ACPStream, type ACPStreamOptions } from "./acp.ts";
+import { ROLE_ROUTER, attenuateBiscuit, requirePublish, requireRole, sealBiscuit, sealBiscuitForWire, type VerifiedBiscuit } from "./biscuit.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 import { encodeAuthFrame } from "./credential.ts";
 import { canonicalPeerId } from "./identity.ts";
-import { findPeer, findProviders, isServiceType, parseServiceTarget, peerKey, provide, serviceKey, withdraw, type DirectoryRouter } from "./discovery.ts";
+import { findPeer, findProviders, isServiceType, parseServiceTarget, serviceKey, type DirectoryRouter } from "./discovery.ts";
 import type { PeerRecord, RouterGoAway, RouterInfo, TaskAuthorizationRuleSchema } from "./gen/agentmesh_pb.ts";
-import { createMeshHost, listenThroughRelay, type MeshHost, type MeshHostOptions, type RelayListener } from "./host.ts";
-import { openMCPSession, requireEgressLabels, type MCPSession, type MCPSessionOptions } from "./mcp.ts";
+import { createMeshHost, type MeshHost, type MeshHostOptions } from "./host.ts";
+import { listMCPTools, openMCPSession, requireEgressLabels, type MCPSession, type MCPSessionOptions } from "./mcp.ts";
 import type { AgentMesh, ControlPlaneSync } from "./mesh.ts";
-import {
-  HTTP_HANDLER_OPTIONS,
-  HTTP_PROTOCOL,
-  a2aEndpoint,
-  fetchOverStream,
-  httpRequestOverStream,
-  meshURL,
-  splitMeshURL,
-  type A2AEndpoint,
-  type A2AEndpointSpec,
-  type HTTPRequestOptions,
-  type HTTPResponse,
-  type ProviderOptions,
-} from "./libp2p-http.ts";
-import { ingressHandler } from "./platform/ingress.ts";
+import { fetchOverStream, httpRequestOverStream, meshURL, splitMeshURL, type HTTPRequestOptions, type HTTPResponse } from "./libp2p-http.ts";
 import { BanSet, GOSSIP_EVENTS_TOPIC, MeshEvent_Type, verifyMeshEvent } from "./sync.ts";
 
-/** Default number of routers a member attaches to and reserves on at join. */
+/** Default number of routers a member attaches to at join. */
 export const DEFAULT_ROUTERS = 2;
 /** Default backoff delays before replacing a dropped held router. */
 export const ROUTER_REDIAL_BACKOFFS_MS: readonly number[] = [2_000, 4_000, 8_000];
@@ -68,7 +52,7 @@ export interface JoinOptions extends MeshHostOptions {
    */
   routerAddresses?: string[];
   /**
-   * Number of routers to hold and reserve on at a time (agentmesh-node's --routers).
+   * Number of routers to hold at a time (agentmesh-node's --routers).
    * Defaults to DEFAULT_ROUTERS (2).
    */
   routers?: number;
@@ -88,18 +72,10 @@ export interface JoinOptions extends MeshHostOptions {
    * Defaults to ROUTER_REDIAL_BACKOFFS_MS ([2000, 4000, 8000]).
    */
   routerRedialBackoffsMs?: readonly number[];
-  /**
-   * Reserve a relay slot on each held router that admits us, so peers can
-   * reach this member through the routers. On by default; a member that
-   * only calls out can turn it off.
-   */
-  reserveRelay?: boolean;
   /** Refresh the credential this long before it expires. */
   refreshLeadMs?: number;
   /** Retry a failed refresh after this long. */
   refreshRetryMs?: number;
-  /** How often the mesh policy is re-read from the control plane while accepting callers. */
-  policySyncIntervalMs?: number;
   /**
    * How often keys, bans and router addresses are pulled from the control
    * plane (agentmesh-node's --control-plane-sync-interval). Gossip events bring a
@@ -109,16 +85,11 @@ export interface JoinOptions extends MeshHostOptions {
   /** Upper bound of the random delay before a pull an event triggered. */
   controlPlaneSyncJitterMs?: number;
   /**
-   * How often the relay reservation is checked while reserveRelay is on: a
-   * router that restarted or trimmed the connection dropped it, and this is
-   * how long the member is unreachable at most before it reserves again.
+   * How often the held routers are checked: a router that restarted or
+   * trimmed the connection dropped it, and this is how long the member goes
+   * at most without it before it redials or replaces it.
    */
-  relayCheckIntervalMs?: number;
-  /**
-   * How often this member announces where it is reached under its peer
-   * key (default 5 minutes, agentmesh-node's reprovide interval).
-   */
-  announceIntervalMs?: number;
+  routerCheckIntervalMs?: number;
   /**
    * agentmesh-node's egress.require_labels for an SDK member: every provider this
    * session calls must attest all of these pairs, on top of a call's
@@ -126,8 +97,8 @@ export interface JoinOptions extends MeshHostOptions {
    */
   egressRequireLabels?: Record<string, string>;
   /**
-   * Bounds the whole join: the control plane sync, and the dial, auth
-   * handshake and relay reservation with every router tried. Without one the
+   * Bounds the whole join: the control plane sync, and the dial and auth
+   * handshake with every router tried. Without one the
    * join is bounded by JOIN_TIMEOUT_MS (60s). A join that stops throws an
    * error naming each router tried and the step it was in.
    */
@@ -182,27 +153,26 @@ export interface ToolCallResult {
   raw: unknown;
 }
 
-const DISCOVERY_TIMEOUT_MS = 5_000;
+// Matches the router's directoryRequestTimeout (20s) and lets two held routers
+// each use discovery's 10s REQUEST_TIMEOUT_MS, aligned with Go and Python.
+const DISCOVERY_TIMEOUT_MS = 20_000;
 /** Bounds the DHT walk connect() falls back to for a peer no admitted router relays. */
 const PEER_ROUTING_TIMEOUT_MS = 10_000;
+/** Bounds a single dial step inside connect() even when an outer signal has a longer lifetime. */
+const DIAL_STEP_TIMEOUT_MS = 10_000;
+/** Bounds connect() when the caller passes no signal. */
+export const CONNECT_TIMEOUT_MS = 30_000;
+/** Bounds a graceful hangUp before libp2p aborts the underlying connection. */
+const HANGUP_TIMEOUT_MS = 2_000;
 
 const DEFAULT_REFRESH_LEAD_MS = 60 * 60 * 1000;
 const DEFAULT_REFRESH_RETRY_MS = 30 * 1000;
 const MIN_REFRESH_DELAY_MS = 2_000;
-/** agentmesh-node's --control-plane-sync-interval default. */
-const DEFAULT_POLICY_SYNC_MS = 15 * 60 * 1000;
 /** agentmesh-node's --control-plane-sync-interval default, and its 2s first pull. */
 const DEFAULT_CONTROL_PLANE_SYNC_MS = 15 * 60 * 1000;
 const FIRST_CONTROL_PLANE_SYNC_MS = 2_000;
 const DEFAULT_CONTROL_PLANE_SYNC_JITTER_MS = 2_000;
-const DEFAULT_RELAY_CHECK_MS = 30 * 1000;
-/**
- * How often a member announces where it is reached: agentmesh-node's default
- * reprovide interval, a third of the mesh's default record TTL.
- */
-const DEFAULT_ANNOUNCE_MS = 5 * 60 * 1000;
-/** What close() waits for the member's record to be withdrawn. */
-const WITHDRAW_TIMEOUT_MS = 2 * 1000;
+const DEFAULT_ROUTER_CHECK_MS = 30 * 1000;
 /**
  * Bounds a join whose caller passed no signal: each step has a timeout of
  * its own, but a join tries them in turn over every router it is offered.
@@ -216,41 +186,39 @@ export const JOIN_TIMEOUT_MS = 60_000;
 export const JOIN_SYNC_TIMEOUT_MS = 5_000;
 /** How long a provider's positive egress verdict is kept; agentmesh-node's labelGateTTL. */
 const EGRESS_VERDICT_TTL_MS = 5 * 60 * 1000;
+/** Maximum cached (peerId, targetService) egress verdicts before evicting expired/oldest entries. */
+const MAX_EGRESS_VERDICTS = 1024;
+/** Maximum distinct unjoined relay routers dialed concurrently from a single directory lookup. */
+const MAX_PENDING_RELAYS = 16;
+/** Maximum 32-bit signed setTimeout delay in Node.js and browsers (~24.85 days). */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * A member that is on the mesh: a libp2p host authenticated with at least
- * one router, answering the auth handshake for peers that dial it, and
- * keeping its credential fresh. Close it to leave.
+ * one router, keeping its credential fresh. Close it to leave.
  */
 export class MeshSession {
   readonly mesh: AgentMesh;
   readonly node: MeshHost;
   readonly routers: AdmittedRouter[];
-  /** Peers that passed the inbound auth handshake, with their credential's expiration. */
-  readonly authenticatedPeers: Map<string, Date>;
   /** Peers the control plane has banned; connections to and from them are refused. */
   readonly banned: BanSet;
   /** Count of /mesh/goaway/1.0.0 frames received from held routers, keyed by reason name (DRAINING, OVERLOADED, REASON_UNSPECIFIED). */
   readonly goAwayReceived: Map<string, number>;
   /** Routers currently shunned (after a go-away or failed redial), mapped to the unix ms when the shun expires. */
   readonly shunnedRouters: Map<string, number>;
-  /** This member's agent, once acceptA2A was called. */
-  endpoint: A2AEndpoint | undefined;
   #refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  #policyTimer: ReturnType<typeof setInterval> | undefined;
   #syncTimer: ReturnType<typeof setTimeout> | undefined;
-  #relayTimer: ReturnType<typeof setInterval> | undefined;
-  #announceTimer: ReturnType<typeof setInterval> | undefined;
-  /** The addresses of the record last announced under this member's peer key. */
-  #announced: string[] = [];
+  #routerTimer: ReturnType<typeof setInterval> | undefined;
   #syncing: Promise<ControlPlaneSync> | undefined;
   #refreshing: Promise<void> | undefined;
-  #keepingRelay: Promise<void> | undefined;
-  #keepRelayPending = false;
+  /** A triggered pull is due and its timer has not fired yet. */
+  #syncTriggered = false;
+  /** Counts sync timers fired; only the latest schedules the next periodic pull. */
+  #syncRuns = 0;
+  #keepingRouters: Promise<void> | undefined;
+  #keepRoutersPending = false;
   readonly #heldRouterIds: Set<string>;
-  readonly #relayListeners: Map<string, RelayListener>;
-  readonly #freeRelayListeners: RelayListener[];
-  readonly #reserveRelay: boolean;
   readonly #targetRouters: number;
   readonly #routerSelector: Record<string, string> | undefined;
   readonly #routerPrefer: Record<string, string> | undefined;
@@ -258,44 +226,43 @@ export class MeshSession {
   readonly #redialBackoffsMs: readonly number[];
   readonly #refreshLeadMs: number;
   readonly #refreshRetryMs: number;
-  readonly #policySyncMs: number;
   readonly #syncIntervalMs: number;
   readonly #syncJitterMs: number;
-  #policyRules: string[] | undefined;
+  readonly #policyRulesRef: { current: string[] | undefined };
   readonly #egressRequireLabels: Record<string, string> | undefined;
   /** Peers verified as enrolled and holding the floor, until when; misses are never kept. */
-  readonly #egressVerdicts = new Map<string, Date>();
+  readonly #egressVerdicts: Map<string, Date>;
   readonly #taskBiscuit: Uint8Array | undefined;
+  #sealedTaskBiscuit: Uint8Array | undefined;
   readonly #isTaskView: boolean;
+  readonly #closeController = new AbortController();
   #closed = false;
 
   constructor(
     mesh: AgentMesh,
     node: MeshHost,
     routers: AdmittedRouter[],
-    authenticatedPeers: Map<string, Date>,
     banned: BanSet,
     options: JoinOptions,
-    relayListeners?: Map<string, RelayListener>,
     taskBiscuit?: Uint8Array,
     sharedState?: {
       heldRouterIds: Set<string>;
-      freeRelayListeners: RelayListener[];
       goAwayReceived: Map<string, number>;
       shunnedRouters: Map<string, number>;
+      policyRulesRef: { current: string[] | undefined };
+      egressVerdicts: Map<string, Date>;
     },
+    sealedTaskBiscuit?: Uint8Array,
   ) {
     this.mesh = mesh;
     this.node = node;
     this.routers = routers;
-    this.authenticatedPeers = authenticatedPeers;
     this.banned = banned;
     this.goAwayReceived = sharedState?.goAwayReceived ?? new Map<string, number>();
     this.shunnedRouters = sharedState?.shunnedRouters ?? new Map<string, number>();
     this.#heldRouterIds = sharedState?.heldRouterIds ?? new Set(routers.map((r) => r.peerId));
-    this.#relayListeners = relayListeners ?? new Map<string, RelayListener>();
-    this.#freeRelayListeners = sharedState?.freeRelayListeners ?? [];
-    this.#reserveRelay = options.reserveRelay ?? true;
+    this.#policyRulesRef = sharedState?.policyRulesRef ?? { current: undefined };
+    this.#egressVerdicts = sharedState?.egressVerdicts ?? new Map<string, Date>();
     this.#targetRouters = options.routers !== undefined && options.routers > 0 ? options.routers : DEFAULT_ROUTERS;
     this.#routerSelector = options.routerSelector;
     this.#routerPrefer = options.routerPrefer;
@@ -303,11 +270,11 @@ export class MeshSession {
     this.#redialBackoffsMs = options.routerRedialBackoffsMs ?? ROUTER_REDIAL_BACKOFFS_MS;
     this.#refreshLeadMs = options.refreshLeadMs ?? DEFAULT_REFRESH_LEAD_MS;
     this.#refreshRetryMs = options.refreshRetryMs ?? DEFAULT_REFRESH_RETRY_MS;
-    this.#policySyncMs = options.policySyncIntervalMs ?? DEFAULT_POLICY_SYNC_MS;
     this.#syncIntervalMs = options.controlPlaneSyncIntervalMs ?? DEFAULT_CONTROL_PLANE_SYNC_MS;
     this.#syncJitterMs = options.controlPlaneSyncJitterMs ?? DEFAULT_CONTROL_PLANE_SYNC_JITTER_MS;
     this.#egressRequireLabels = options.egressRequireLabels;
     this.#taskBiscuit = taskBiscuit;
+    this.#sealedTaskBiscuit = sealedTaskBiscuit;
     this.#isTaskView = taskBiscuit !== undefined;
     if (!this.#isTaskView) {
       this.#scheduleRefresh();
@@ -316,10 +283,8 @@ export class MeshSession {
       if (this.#syncIntervalMs > 0) {
         this.#scheduleSync(Math.min(FIRST_CONTROL_PLANE_SYNC_MS, this.#syncIntervalMs));
       }
-      this.#relayTimer = setInterval(() => void this.keepRelay().catch(() => {}), options.relayCheckIntervalMs ?? DEFAULT_RELAY_CHECK_MS);
-      this.#relayTimer.unref?.();
-      this.#announceTimer = setInterval(() => void this.announce().catch(() => {}), options.announceIntervalMs ?? DEFAULT_ANNOUNCE_MS);
-      this.#announceTimer.unref?.();
+      this.#routerTimer = setInterval(() => void this.keepRouters().catch(() => {}), options.routerCheckIntervalMs ?? DEFAULT_ROUTER_CHECK_MS);
+      this.#routerTimer.unref?.();
     }
   }
 
@@ -327,19 +292,41 @@ export class MeshSession {
     return this.node.peerId.toString();
   }
 
-  /** The Biscuit presented on outbound service calls (task-attenuated when derived via attenuate()). */
+  /**
+   * The sealed Biscuit presented on outbound service calls (task-attenuated
+   * when derived via attenuate()). Always sealed so downstream peers cannot
+   * append tar_block attenuations offline.
+   */
   get biscuit(): Uint8Array {
+    return this.#sealedTaskBiscuit ?? this.mesh.wireBiscuit;
+  }
+
+  /** Local unsealed source Biscuit used solely for local .attenuate() / .seal(). */
+  #unsealedBiscuit(): Uint8Array {
     return this.#taskBiscuit ?? this.mesh.credential.biscuit;
+  }
+
+  /** Returns the sealed Biscuit for P2P wire transmission, sealing lazily if needed. */
+  async #wireBiscuit(): Promise<Uint8Array> {
+    if (this.#sealedTaskBiscuit !== undefined) {
+      return this.#sealedTaskBiscuit;
+    }
+    if (this.#taskBiscuit !== undefined) {
+      this.#sealedTaskBiscuit = await sealBiscuitForWire(this.#taskBiscuit, this.mesh.credential.controlPlaneKeys);
+      return this.#sealedTaskBiscuit;
+    }
+    return this.mesh.wireBiscuit;
   }
 
   /**
    * Returns a task-scoped MeshSession view sharing the underlying libp2p host
    * whose outbound MCP and HTTP service calls carry a Biscuit attenuated offline
-   * in memory with rule.
+   * in memory with rule (and sealed on the wire).
    */
   async attenuate(rule: MessageInitShape<typeof TaskAuthorizationRuleSchema>): Promise<MeshSession> {
-    const nextBiscuit = await attenuateBiscuit(this.biscuit, rule, this.mesh.credential.controlPlaneKeys);
-    return this.#deriveWithBiscuit(nextBiscuit);
+    const nextBiscuit = await attenuateBiscuit(this.#unsealedBiscuit(), rule, this.mesh.credential.controlPlaneKeys);
+    const wireCopy = await sealBiscuitForWire(nextBiscuit, this.mesh.credential.controlPlaneKeys);
+    return this.#deriveWithBiscuit(nextBiscuit, wireCopy);
   }
 
   /**
@@ -347,18 +334,16 @@ export class MeshSession {
    * holders cannot append any further blocks.
    */
   async seal(): Promise<MeshSession> {
-    const sealed = await sealBiscuit(this.biscuit, this.mesh.credential.controlPlaneKeys);
-    return this.#deriveWithBiscuit(sealed);
+    const sealed = await sealBiscuit(this.#unsealedBiscuit(), this.mesh.credential.controlPlaneKeys);
+    return this.#deriveWithBiscuit(sealed, sealed);
   }
 
-  #deriveWithBiscuit(taskBiscuit: Uint8Array): MeshSession {
+  #deriveWithBiscuit(taskBiscuit: Uint8Array, sealedTaskBiscuit: Uint8Array): MeshSession {
     const opts: JoinOptions = {
       refreshLeadMs: this.#refreshLeadMs,
       refreshRetryMs: this.#refreshRetryMs,
-      policySyncIntervalMs: this.#policySyncMs,
       controlPlaneSyncIntervalMs: 0,
       controlPlaneSyncJitterMs: this.#syncJitterMs,
-      reserveRelay: this.#reserveRelay,
       routers: this.#targetRouters,
       routerRedialBackoffsMs: this.#redialBackoffsMs,
       ...(this.#routerSelector !== undefined ? { routerSelector: this.#routerSelector } : {}),
@@ -366,12 +351,22 @@ export class MeshSession {
       ...(this.#pinnedRouterAddresses !== undefined ? { routerAddresses: this.#pinnedRouterAddresses } : {}),
       ...(this.#egressRequireLabels !== undefined ? { egressRequireLabels: this.#egressRequireLabels } : {}),
     };
-    return new MeshSession(this.mesh, this.node, this.routers, this.authenticatedPeers, this.banned, opts, this.#relayListeners, taskBiscuit, {
-      heldRouterIds: this.#heldRouterIds,
-      freeRelayListeners: this.#freeRelayListeners,
-      goAwayReceived: this.goAwayReceived,
-      shunnedRouters: this.shunnedRouters,
-    });
+    return new MeshSession(
+      this.mesh,
+      this.node,
+      this.routers,
+      this.banned,
+      opts,
+      taskBiscuit,
+      {
+        heldRouterIds: this.#heldRouterIds,
+        goAwayReceived: this.goAwayReceived,
+        shunnedRouters: this.shunnedRouters,
+        policyRulesRef: this.#policyRulesRef,
+        egressVerdicts: this.#egressVerdicts,
+      },
+      sealedTaskBiscuit,
+    );
   }
 
   /**
@@ -381,46 +376,6 @@ export class MeshSession {
    */
   static meshURL(peerId: string, targetService: string, path = ""): string {
     return meshURL(peerId, targetService, path);
-  }
-
-  /** The mesh URL of this member's own agent, once acceptA2A was called. */
-  get agentURL(): string | undefined {
-    return this.endpoint === undefined ? undefined : meshURL(this.peerId, this.endpoint.service);
-  }
-
-  /** Addresses peers can dial this member on, including relayed ones. */
-  get addresses(): Multiaddr[] {
-    return this.node.getMultiaddrs();
-  }
-
-  /** The `.../p2p-circuit/p2p/<self>` addresses reserved on held routers. */
-  get relayAddresses(): Multiaddr[] {
-    return this.node
-      .getMultiaddrs()
-      .filter((ma) => {
-        const s = ma.toString();
-        return s.includes("/p2p-circuit") && [...this.#heldRouterIds].some((id) => s.includes(`/p2p/${id}/p2p-circuit`));
-      });
-  }
-
-  /**
-   * Announces where this member is reached, its relayed addresses on the
-   * routers it holds, under its peer key, so that a peer attached to other
-   * routers finds it by ID. Runs after join, when the addresses change and
-   * every announceIntervalMs; the record outlives its last announcement by
-   * the mesh's record TTL. A member with no relayed address announces
-   * nothing: there is nothing to reach it at.
-   */
-  async announce(signal?: AbortSignal): Promise<void> {
-    if (this.#closed || this.#isTaskView) {
-      return;
-    }
-    const addrs = this.relayAddresses.map(String).sort();
-    if (addrs.length === 0) {
-      return;
-    }
-    await provide(this.#directoryRouters(), await peerKey(this.peerId), addrs, signal);
-    this.#announced = addrs;
   }
 
   /** Whether peerId is currently one of the routers this member holds. */
@@ -447,7 +402,7 @@ export class MeshSession {
     this.goAwayReceived.set(reason, (this.goAwayReceived.get(reason) ?? 0) + 1);
     this.#shunRouter(canonical, retryAfterMs);
     await this.#detachRouter(canonical);
-    await this.keepRelay().catch(() => {});
+    await this.keepRouters().catch(() => {});
   }
 
   #shunRouter(peerId: string, durationMs: number): void {
@@ -468,36 +423,19 @@ export class MeshSession {
 
   async #detachRouter(peerId: string): Promise<void> {
     this.#heldRouterIds.delete(peerId);
-    const idx = this.routers.findIndex((r) => r.peerId === peerId);
-    if (idx !== -1) {
+    for (let idx = this.routers.findIndex((r) => r.peerId === peerId); idx !== -1; idx = this.routers.findIndex((r) => r.peerId === peerId)) {
       this.routers.splice(idx, 1);
     }
-    const listener = this.#relayListeners.get(peerId);
-    if (listener !== undefined) {
-      this.#relayListeners.delete(peerId);
-      this.#freeRelayListeners.push(listener);
-    }
-    try {
-      await this.node.hangUp(peerIdFromString(peerId));
-    } catch {
-      // Already disconnected.
-    }
+    await this.#hangUp(peerId);
   }
 
-  async #reserveOnRouter(peerId: string, addr: Multiaddr): Promise<void> {
-    const existing = this.#relayListeners.get(peerId);
-    if (existing !== undefined) {
-      await existing.listen(addr.encapsulate("/p2p-circuit"));
-      return;
+  /** Hangs up a peer with a bounded graceful close so a half-open connection cannot wedge the caller. */
+  async #hangUp(peerId: string): Promise<void> {
+    try {
+      await this.node.hangUp(peerIdFromString(peerId), { signal: AbortSignal.timeout(HANGUP_TIMEOUT_MS) });
+    } catch {
+      // Not connected, already disconnected, or timed out waiting for graceful close.
     }
-    const free = this.#freeRelayListeners.pop();
-    if (free !== undefined) {
-      await free.listen(addr.encapsulate("/p2p-circuit"));
-      this.#relayListeners.set(peerId, free);
-      return;
-    }
-    const listener = await listenThroughRelay(this.node, addr);
-    this.#relayListeners.set(peerId, listener);
   }
 
   #upsertHeldRouter(router: AdmittedRouter): void {
@@ -521,7 +459,7 @@ export class MeshSession {
     const candidates = this.#candidatesForHolding();
     let matched = 0;
     for (const c of candidates) {
-      if (matchesLabels(c.labels, this.#routerSelector)) {
+      if (!this.banned.has(c.peerId) && matchesLabels(c.labels, this.#routerSelector)) {
         matched++;
       }
     }
@@ -550,15 +488,15 @@ export class MeshSession {
   }
 
   /**
-   * A router forgets the admission with the connection it came on, and
-   * js-libp2p reconnects to a relay on its own, so every new connection to a
-   * router runs the handshake again: the relay's own renewal of the
-   * reservation then still passes the router's check.
+   * A router forgets the admission with the connection it came on, so every
+   * new connection to a router runs the handshake again, whichever dial
+   * opened it: a circuit through the router opens one when none is open.
    */
   #keepRouterAdmissions(): void {
     this.node.addEventListener("connection:open", (evt) => {
       const conn = evt.detail;
-      if (this.#closed || !this.routers.some((r) => r.peerId === conn.remotePeer.toString())) {
+      const remoteId = conn.remotePeer.toString();
+      if (this.#closed || this.banned.has(remoteId) || !this.routers.some((r) => r.peerId === remoteId)) {
         return;
       }
       void this.#authenticateRouter(conn).catch(() => {});
@@ -595,41 +533,27 @@ export class MeshSession {
   }
 
   /**
-   * Maintains held routers and relay reservations: when a held router's
-   * connection or reservation drops, redials it first (2s, 4s, 8s by default)
-   * using its current address from the catalog; if it does not recover or
-   * refuses auth, shuns it and tops up from the catalog. Runs on
-   * relayCheckIntervalMs and immediately after a /mesh/goaway/1.0.0 frame.
+   * Maintains held routers: when a held router's connection drops, redials
+   * it first (2s, 4s, 8s by default) using its current address from the
+   * catalog; if it does not recover or refuses auth, shuns it and tops up
+   * from the catalog. Runs on routerCheckIntervalMs and immediately after a
+   * /mesh/goaway/1.0.0 frame.
    */
-  keepRelay(): Promise<void> {
-    if (this.#keepingRelay !== undefined) {
-      this.#keepRelayPending = true;
-      return this.#keepingRelay;
+  keepRouters(): Promise<void> {
+    if (this.#keepingRouters !== undefined) {
+      this.#keepRoutersPending = true;
+      return this.#keepingRouters;
     }
     const run = async (): Promise<void> => {
       do {
-        this.#keepRelayPending = false;
-        await this.#keepRelayOnce();
-      } while (this.#keepRelayPending && !this.#closed);
+        this.#keepRoutersPending = false;
+        await this.#maintainRouters();
+      } while (this.#keepRoutersPending && !this.#closed);
     };
-    this.#keepingRelay = run().finally(() => {
-      this.#keepingRelay = undefined;
+    this.#keepingRouters = run().finally(() => {
+      this.#keepingRouters = undefined;
     });
-    return this.#keepingRelay;
-  }
-
-  async #keepRelayOnce(): Promise<void> {
-    if (this.#closed) {
-      return;
-    }
-    try {
-      await this.#maintainRouters();
-    } finally {
-      const addrs = this.relayAddresses.map(String).sort();
-      if (!this.#closed && addrs.length > 0 && addrs.join(" ") !== this.#announced.join(" ")) {
-        await this.announce().catch(() => {});
-      }
-    }
+    return this.#keepingRouters;
   }
 
   async #maintainRouters(): Promise<void> {
@@ -638,47 +562,42 @@ export class MeshSession {
       if (this.#closed) {
         return;
       }
-      if (this.#isRouterShunned(r.peerId)) {
+      if (this.banned.has(r.peerId) || this.#isRouterShunned(r.peerId)) {
         await this.#detachRouter(r.peerId);
         continue;
       }
       const isConnected = this.node
         .getConnections(peerIdFromString(r.peerId))
         .some((c) => c.status === "open" && !c.remoteAddr.toString().includes("/p2p-circuit"));
-      const hasRelay = !this.#reserveRelay || this.relayAddresses.some((ma) => ma.toString().includes(`/p2p/${r.peerId}/p2p-circuit`));
-      if (isConnected && hasRelay) {
+      if (isConnected) {
         continue;
       }
       let reconnected = false;
       for (const backoffMs of [0, ...this.#redialBackoffsMs]) {
-        if (this.#closed || this.#isRouterShunned(r.peerId)) {
+        if (this.#closed || this.banned.has(r.peerId) || this.#isRouterShunned(r.peerId)) {
           break;
         }
         if (backoffMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          await sleepUnref(backoffMs, this.#closeController.signal);
         }
-        if (this.#closed || this.#isRouterShunned(r.peerId)) {
+        if (this.#closed || this.banned.has(r.peerId) || this.#isRouterShunned(r.peerId)) {
           break;
         }
         const addrs = this.#candidateAddressesFor(r.peerId, r.addr);
         let conn: Connection;
         try {
-          conn = await this.node.dial(addrs);
+          conn = await this.node.dial(addrs, { signal: boundSignal(this.#closeController.signal, DIAL_STEP_TIMEOUT_MS) });
         } catch {
           continue;
         }
         try {
-          const credential = await this.#authenticateRouter(conn);
+          const credential = await this.#authenticateRouter(conn, this.#closeController.signal);
           requireRole(credential, ROLE_ROUTER);
-          const addr = connectedAddress(conn, r.peerId);
-          if (this.#reserveRelay) {
-            await this.#reserveOnRouter(r.peerId, addr);
-          }
-          this.#upsertHeldRouter({ peerId: r.peerId, addr, credential });
+          this.#upsertHeldRouter({ peerId: r.peerId, addr: connectedAddress(conn, r.peerId), credential });
           reconnected = true;
           break;
         } catch {
-          // Router refused auth or reservation after connecting; fail over immediately.
+          // Router refused auth after connecting; fail over immediately.
           break;
         }
       }
@@ -689,12 +608,12 @@ export class MeshSession {
     }
 
     if (!this.#closed && this.#heldRouterIds.size < this.#wantRouters()) {
-      await this.topUpRouters();
+      await this.topUpRouters(this.#closeController.signal);
     }
   }
 
   /**
-   * Attaches and reserves on additional routers from the catalog until this
+   * Attaches additional routers from the catalog until this
    * session holds wantRouters() routers or no more eligible candidates remain.
    */
   async topUpRouters(signal?: AbortSignal): Promise<string[]> {
@@ -705,8 +624,11 @@ export class MeshSession {
     const candidates = this.#candidatesForHolding();
     const tried = new Set<string>();
     while (!this.#closed && this.#heldRouterIds.size < want) {
+      if (aborted()) {
+        return failures;
+      }
       const need = want - this.#heldRouterIds.size;
-      const exclude = new Set<string>([...this.#heldRouterIds, ...tried]);
+      const exclude = new Set<string>([...this.#heldRouterIds, ...tried, ...this.banned.peers()]);
       const picks = selectRouters(candidates, need, {
         ...(this.#routerSelector !== undefined ? { selector: this.#routerSelector } : {}),
         ...(this.#routerPrefer !== undefined ? { prefer: this.#routerPrefer } : {}),
@@ -717,38 +639,41 @@ export class MeshSession {
         break;
       }
       let progress = false;
+      const attemptSignal = signal !== undefined ? AbortSignal.any([signal, this.#closeController.signal]) : this.#closeController.signal;
       for (const cand of picks) {
-        // A router not dialed yet is not tried under a signal that has
-        // already aborted: it would fail at once and be shunned for nothing.
-        if (aborted()) {
-          return failures;
-        }
         tried.add(cand.peerId);
-        // Each step has a timeout of its own; the failure names the one the
-        // router was in, so a join that hangs says where.
-        let step = `dial ${cand.addresses.map(String).join(", ")}`;
-        try {
-          const conn = await this.node.dial(cand.addresses, signal !== undefined ? { signal } : {});
-          step = "auth handshake";
-          const credential = await this.#authenticateRouter(conn, signal);
-          requireRole(credential, ROLE_ROUTER);
-          const addr = connectedAddress(conn, cand.peerId);
-          if (this.#reserveRelay) {
-            step = "relay reservation";
-            await this.#reserveOnRouter(cand.peerId, addr);
+      }
+      await Promise.all(
+        picks.map(async (cand) => {
+          // A router not dialed yet is not tried under a signal that has
+          // already aborted: it would fail at once and be shunned for nothing.
+          if (aborted() || this.#closed) {
+            return;
           }
-          this.#upsertHeldRouter({ peerId: cand.peerId, addr, credential });
-          progress = true;
-        } catch (err) {
-          failures.push(`${cand.peerId}: ${step}: ${errorText(err)}`);
-          await this.node.hangUp(peerIdFromString(cand.peerId)).catch(() => {});
-          // A router cut off by the signal did not fail on its own, so it is
-          // not shunned.
-          if (aborted()) {
-            return failures;
+          // Each step has a timeout of its own; the failure names the one the
+          // router was in, so a join that hangs says where.
+          let step = `dial ${cand.addresses.map(String).join(", ")}`;
+          try {
+            const conn = await this.node.dial(cand.addresses, { signal: boundSignal(attemptSignal, DIAL_STEP_TIMEOUT_MS) });
+            step = "auth handshake";
+            const credential = await this.#authenticateRouter(conn, attemptSignal);
+            requireRole(credential, ROLE_ROUTER);
+            this.#upsertHeldRouter({ peerId: cand.peerId, addr: connectedAddress(conn, cand.peerId), credential });
+            progress = true;
+          } catch (err) {
+            failures.push(`${cand.peerId}: ${step}: ${errorText(err)}`);
+            await this.#hangUp(cand.peerId);
+            // A router cut off by the signal did not fail on its own, so it is
+            // not shunned.
+            if (aborted() || this.#closed) {
+              return;
+            }
+            this.#shunRouter(cand.peerId, ROUTER_SHUN_DURATION_MS);
           }
-          this.#shunRouter(cand.peerId, ROUTER_SHUN_DURATION_MS);
-        }
+        }),
+      );
+      if (aborted() || this.#closed) {
+        return failures;
       }
       if (!progress && picks.length < need) {
         break;
@@ -772,24 +697,27 @@ export class MeshSession {
     if (peerId !== undefined && this.banned.has(peerId)) {
       throw new Error(`peer ${peerId} is banned by the control plane`);
     }
-    const options = signal !== undefined ? { signal } : {};
+    const connectSignal = signal ?? AbortSignal.timeout(CONNECT_TIMEOUT_MS);
     try {
-      return await this.node.dial(addrs, options);
+      return await this.node.dial(addrs, { signal: boundSignal(connectSignal, DIAL_STEP_TIMEOUT_MS) });
     } catch (err) {
-      if (peerId === undefined || (typeof peer === "string" && peer.startsWith("/")) || isMultiaddr(peer) || signal?.aborted === true) {
+      if (peerId === undefined || (typeof peer === "string" && peer.startsWith("/")) || isMultiaddr(peer) || connectSignal.aborted) {
         throw err;
       }
       // Each path's reason is kept, as in the Python SDK: a later path's error alone hides why the peer itself did not answer.
       const failures = [`${addrs.join(" ")}: ${errorText(err)}`];
-      for (const more of [() => this.#routedAddresses(peerId, failures, signal), () => this.#unjoinedRouterAddresses(peerId, failures, signal)]) {
-        const routed = await more();
-        if (routed.length === 0) {
-          continue;
-        }
+      const routed = await this.#routedAddresses(peerId, failures, connectSignal);
+      if (routed.length > 0 && !connectSignal.aborted) {
         try {
-          return await this.node.dial(routed, options);
+          return await this.node.dial(routed, { signal: boundSignal(connectSignal, DIAL_STEP_TIMEOUT_MS) });
         } catch (routedErr) {
           failures.push(`${routed.join(" ")}: ${errorText(routedErr)}`);
+        }
+      }
+      if (!connectSignal.aborted) {
+        const viaUnjoined = await this.#connectViaUnjoinedRouters(peerId, failures, connectSignal);
+        if (viaUnjoined !== undefined) {
+          return viaUnjoined;
         }
       }
       throw new Error(`cannot reach ${peerId}:\n  ${failures.join("\n  ")}`);
@@ -797,31 +725,87 @@ export class MeshSession {
   }
 
   /**
-   * The relayed paths to a peer through the routers the control plane lists
-   * that this member has not joined through, each admitted first. The list
-   * is the one the credential carries, refreshed by every control plane
-   * pull, so a router that came up after join is tried too.
+   * Lists routers the control plane advertises that this member has not
+   * admitted yet, grouped by router peer ID so multi-transport routers are
+   * dialed once instead of serially per raw multiaddr entry.
    */
-  async #unjoinedRouterAddresses(peerId: string, failures: string[], signal?: AbortSignal): Promise<Multiaddr[]> {
-    const out: Multiaddr[] = [];
-    for (const text of this.mesh.credential.routerAddresses) {
+  #unjoinedRouterGroups(peerId: string): Array<{ peerId: string; addrs: Multiaddr[] }> {
+    const byRouter = new Map<string, { addrs: Multiaddr[]; seen: Set<string> }>();
+    const addRaw = (text: string) => {
       let addr: Multiaddr;
       try {
         addr = multiaddr(text);
       } catch {
-        continue;
+        return;
       }
       const router = targetPeerOf(addr);
       if (router === undefined || router === peerId || this.banned.has(router) || this.routers.some((r) => r.peerId === router)) {
-        continue;
+        return;
       }
-      try {
-        out.push((await this.#admitRouter(addr, signal)).addr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
-      } catch (err) {
-        failures.push(`${addr}: admit: ${errorText(err)}`);
+      let entry = byRouter.get(router);
+      if (entry === undefined) {
+        entry = { addrs: [], seen: new Set() };
+        byRouter.set(router, entry);
+      }
+      const key = addr.toString();
+      if (!entry.seen.has(key)) {
+        entry.seen.add(key);
+        entry.addrs.push(addr);
+      }
+    };
+    for (const text of this.mesh.credential.routerAddresses) {
+      addRaw(text);
+    }
+    for (const r of this.mesh.routers) {
+      for (const text of r.addresses) {
+        addRaw(text);
       }
     }
-    return out;
+    return [...byRouter.entries()].map(([id, entry]) => ({ peerId: id, addrs: entry.addrs }));
+  }
+
+  /**
+   * Races admitting and dialing a circuit to peerId through every unjoined
+   * router the control plane lists concurrently; the first router that reaches
+   * peerId cancels the rest, matching the Python SDK's _connect_through.
+   */
+  async #connectViaUnjoinedRouters(peerId: string, failures: string[], signal: AbortSignal): Promise<Connection | undefined> {
+    const groups = this.#unjoinedRouterGroups(peerId);
+    if (groups.length === 0) {
+      return undefined;
+    }
+    const race = new AbortController();
+    const attemptSignal = AbortSignal.any([signal, race.signal]);
+    const attemptFailures: string[] = [];
+    const attempts = groups.map(async (group) => {
+      const label = group.addrs.map(String).join(" ");
+      let admitted: AdmittedRouter;
+      try {
+        admitted = await this.#admitRouter(group.addrs, attemptSignal);
+      } catch (err) {
+        if (!race.signal.aborted) {
+          attemptFailures.push(`${label}: admit: ${errorText(err)}`);
+        }
+        throw err;
+      }
+      const circuit = admitted.addr.encapsulate(`/p2p-circuit/p2p/${peerId}`);
+      try {
+        const conn = await this.node.dial(circuit, { signal: boundSignal(attemptSignal, DIAL_STEP_TIMEOUT_MS) });
+        race.abort(new Error("reached peer via another router"));
+        return conn;
+      } catch (err) {
+        if (!race.signal.aborted) {
+          attemptFailures.push(`${circuit}: ${errorText(err)}`);
+        }
+        throw err;
+      }
+    });
+    try {
+      return await Promise.any(attempts);
+    } catch {
+      failures.push(...attemptFailures);
+      return undefined;
+    }
   }
 
   /**
@@ -831,7 +815,7 @@ export class MeshSession {
    * passed the handshake first, and joins the admitted set.
    */
   async #routedAddresses(peerId: string, failures: string[], signal?: AbortSignal): Promise<Multiaddr[]> {
-    const lookup = signal ?? AbortSignal.timeout(PEER_ROUTING_TIMEOUT_MS);
+    const lookup = boundSignal(signal, PEER_ROUTING_TIMEOUT_MS);
     let found: PeerRecord | undefined;
     try {
       found = await findPeer(this.#directoryRouters(), peerId, lookup);
@@ -843,37 +827,80 @@ export class MeshSession {
       return [];
     }
     const out: Multiaddr[] = [];
+    const pendingRelays = new Map<string, Multiaddr[]>();
     for (const text of found.addrs) {
-      const ma = multiaddr(text);
-      const circuit = text.indexOf("/p2p-circuit");
-      if (circuit === -1) {
-        out.push(targetPeerOf(ma) === undefined ? ma.encapsulate(`/p2p/${peerId}`) : ma);
+      let ma: Multiaddr;
+      try {
+        ma = multiaddr(text);
+      } catch {
         continue;
       }
-      const relayAddr = multiaddr(text.slice(0, circuit));
-      const relay = targetPeerOf(relayAddr);
+      const circuit = text.indexOf("/p2p-circuit");
+      if (circuit === -1) {
+        let target: string | undefined;
+        try {
+          target = targetPeerOf(ma);
+        } catch {
+          continue;
+        }
+        if (target !== undefined && target !== peerId) {
+          continue;
+        }
+        out.push(target === undefined ? ma.encapsulate(`/p2p/${peerId}`) : ma);
+        continue;
+      }
+      let relayAddr: Multiaddr;
+      let relay: string | undefined;
+      try {
+        relayAddr = multiaddr(text.slice(0, circuit));
+        relay = targetPeerOf(relayAddr);
+      } catch {
+        continue;
+      }
       if (relay === undefined || this.banned.has(relay)) {
         continue;
       }
-      if (!this.routers.some((r) => r.peerId === relay)) {
-        try {
-          await this.#admitRouter(relayAddr, signal);
-        } catch (err) {
-          failures.push(`${relayAddr}: admit: ${errorText(err)}`);
-          continue;
-        }
+      const held = this.routers.find((r) => r.peerId === relay);
+      if (held !== undefined) {
+        out.push(held.addr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
+        continue;
       }
-      out.push(relayAddr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
+      const list = pendingRelays.get(relay);
+      if (list !== undefined) {
+        list.push(relayAddr);
+      } else if (pendingRelays.size < MAX_PENDING_RELAYS) {
+        pendingRelays.set(relay, [relayAddr]);
+      }
+    }
+    if (pendingRelays.size > 0) {
+      await Promise.all(
+        [...pendingRelays.values()].map(async (relayAddrs) => {
+          try {
+            const admitted = await this.#admitRouter(relayAddrs, signal);
+            out.push(admitted.addr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
+          } catch (err) {
+            failures.push(`${relayAddrs.map(String).join(" ")}: admit: ${errorText(err)}`);
+          }
+        }),
+      );
     }
     return out;
   }
 
   /** Dials a router, runs the handshake and, its role verified, adds it to the admitted set. */
-  async #admitRouter(addr: Multiaddr, signal?: AbortSignal): Promise<AdmittedRouter> {
-    const conn = await this.node.dial(addr, signal !== undefined ? { signal } : {});
-    const credential = await this.#authenticateRouter(conn);
-    requireRole(credential, ROLE_ROUTER);
+  async #admitRouter(addrs: Multiaddr | Multiaddr[], signal?: AbortSignal): Promise<AdmittedRouter> {
+    const conn = await this.node.dial(addrs, { signal: boundSignal(signal, DIAL_STEP_TIMEOUT_MS) });
     const peerId = conn.remotePeer.toString();
+    let credential: VerifiedBiscuit;
+    try {
+      credential = await this.#authenticateRouter(conn, signal);
+      requireRole(credential, ROLE_ROUTER);
+    } catch (err) {
+      if (!this.routers.some((r) => r.peerId === peerId)) {
+        await this.#hangUp(peerId);
+      }
+      throw err;
+    }
     const router = { peerId, addr: connectedAddress(conn, peerId), credential };
     if (!this.routers.some((r) => r.peerId === peerId)) {
       this.routers.push(router);
@@ -892,22 +919,33 @@ export class MeshSession {
       return { peerId: targetPeerOf(ma), addrs: [ma] };
     }
     const peerId = canonicalPeerId(peer.peerId);
-    const advertised = peer.addrs.map((text) => {
-      const ma = multiaddr(text);
-      return targetPeerOf(ma) === undefined ? ma.encapsulate(`/p2p/${peerId}`) : ma;
-    });
+    const advertised: Multiaddr[] = [];
+    for (const text of peer.addrs) {
+      let ma: Multiaddr;
+      let target: string | undefined;
+      try {
+        ma = multiaddr(text);
+        target = targetPeerOf(ma);
+      } catch {
+        continue;
+      }
+      if (target !== undefined && target !== peerId) {
+        continue;
+      }
+      advertised.push(target === undefined ? ma.encapsulate(`/p2p/${peerId}`) : ma);
+    }
     return { peerId, addrs: [...advertised, ...this.relayedAddresses(peerId)] };
   }
 
   /** `<router>/p2p-circuit/p2p/<peer>` through every router that admitted this member. */
   relayedAddresses(peerId: string): Multiaddr[] {
-    return this.routers.map((r) => r.addr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
+    return this.routers.filter((r) => !this.banned.has(r.peerId)).map((r) => r.addr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
   }
 
   /** Connects to a peer and runs the mutual auth handshake, returning its verified credential. */
   async authenticate(peer: Peer, signal?: AbortSignal): Promise<VerifiedBiscuit> {
     const conn = await this.connect(peer, signal);
-    return authenticateWithPeer(conn, this.mesh.authFrame(), this.mesh.credential.controlPlaneKeys);
+    return authenticateWithPeer(conn, this.mesh.authFrame(), this.mesh.credential.controlPlaneKeys, signal);
   }
 
   /**
@@ -919,7 +957,7 @@ export class MeshSession {
   async discover(service: string, name?: string, options: { timeoutMs?: number; limit?: number } = {}): Promise<DiscoveredProvider[]> {
     const target = service.includes("://") ? parseServiceTarget(service) : { type: service, name };
     if (!isServiceType(target.type)) {
-      throw new Error(`service type must be mcp, inference, a2a or egress, got ${JSON.stringify(target.type)}`);
+      throw new Error(`service type must be mcp, inference, a2a, egress or acp, got ${JSON.stringify(target.type)}`);
     }
     const key = await serviceKey(target.type, target.name);
     const signal = AbortSignal.timeout(options.timeoutMs ?? DISCOVERY_TIMEOUT_MS);
@@ -946,14 +984,34 @@ export class MeshSession {
    */
   async openMCP(peer: Peer, targetService: string, options: MCPSessionOptions = {}): Promise<MCPSession> {
     const conn = await this.connect(peer, options.signal);
-    return openMCPSession(conn, encodeAuthFrame(this.biscuit, targetService), this.mesh.credential.controlPlaneKeys, { ...options, policyRules: this.policyRules }, this.#egressRequireLabels);
+    const wireBiscuit = await this.#wireBiscuit();
+    return openMCPSession(conn, encodeAuthFrame(wireBiscuit, targetService), this.mesh.credential.controlPlaneKeys, { ...options, policyRules: this.policyRules }, this.#egressRequireLabels);
+  }
+
+  /**
+   * Opens a raw authenticated /mesh/acp/1.0.0 bidirectional pass-through stream
+   * to a command-backed ACP service (acp://<name>). For HTTP+SSE ACP services
+   * (such as agentmesh-node acp serve or meshnet.ListenACP), use session.fetch()
+   * directly against http://agentmesh.local/mesh/<peer_id>/acp/<name>/...
+   */
+  async openACPStream(peer: Peer, serviceNameOrURI: string, options: ACPStreamOptions = {}): Promise<ACPStream> {
+    const targetService = normalizeACPServiceTarget(serviceNameOrURI);
+    const conn = await this.connect(peer, options.signal);
+    const wireBiscuit = await this.#wireBiscuit();
+    return openACPStream(
+      conn,
+      encodeAuthFrame(wireBiscuit, targetService),
+      this.mesh.credential.controlPlaneKeys,
+      { ...options, policyRules: this.policyRules },
+      this.#egressRequireLabels,
+    );
   }
 
   /** Lists the tools a provider serves for a service. */
   async listTools(peer: Peer, targetService: string, options: MCPSessionOptions = {}): Promise<{ name: string; description?: string }[]> {
     const mcp = await this.openMCP(peer, targetService, options);
     try {
-      const { tools } = await mcp.client.listTools();
+      const tools = await listMCPTools(mcp.client, options.signal);
       return tools.map((t) => (t.description !== undefined ? { name: t.name, description: t.description } : { name: t.name }));
     } finally {
       await mcp.close();
@@ -964,7 +1022,11 @@ export class MeshSession {
   async callTool(peer: Peer, targetService: string, tool: string, args: Record<string, unknown> = {}, options: MCPSessionOptions = {}): Promise<ToolCallResult> {
     const mcp = await this.openMCP(peer, targetService, options);
     try {
-      const result = await mcp.client.callTool({ name: tool, arguments: args });
+      const result = await mcp.client.callTool(
+        { name: tool, arguments: args },
+        undefined,
+        options.signal === undefined ? undefined : { signal: options.signal },
+      );
       const content = Array.isArray(result.content) ? (result.content as Array<{ type: string; text?: string }>) : [];
       return {
         isError: result.isError === true,
@@ -979,15 +1041,17 @@ export class MeshSession {
   /** Refreshes now and reschedules; exposed so a caller can force it. */
   async refresh(): Promise<void> {
     await this.#refreshCredential();
-    this.#scheduleRefresh();
+    if (!this.#isTaskView) {
+      this.#scheduleRefresh();
+    }
   }
 
   /**
    * Trades the credential for a fresh one and shows it to every router this
    * member is connected to. A router admits a peer until the biscuit it was
    * shown expires, whatever the connection does; a refreshed credential it
-   * never sees leaves it refusing relay circuits to this member once the
-   * old one lapses, with every connection still open.
+   * never sees leaves it refusing this member's relay circuits once the old
+   * one lapses, with every connection still open.
    */
   #refreshCredential(): Promise<void> {
     this.#refreshing = (async () => {
@@ -1000,7 +1064,7 @@ export class MeshSession {
   /**
    * Runs the handshake again on the open connection to each admitted
    * router; the router records the expiry of the credential it is shown.
-   * A router without an open connection is left to keepRelay and the
+   * A router without an open connection is left to keepRouters and the
    * connection:open listener, which handshake on the next connection.
    */
   async #readmitRouters(): Promise<void> {
@@ -1020,9 +1084,9 @@ export class MeshSession {
   }
 
   /**
-   * Pulls keys, bans and router addresses from the control plane now, and
-   * the mesh policy when accepting callers, then applies them: a newly
-   * banned peer is hung up on and dropped from the admitted set. Concurrent
+   * Pulls keys, bans, router addresses and the mesh policy from the control
+   * plane now, then applies them: a newly
+   * banned peer is hung up on. Concurrent
    * calls share one pull. Errors of individual parts are in the result, not
    * thrown.
    */
@@ -1034,7 +1098,14 @@ export class MeshSession {
   }
 
   async #syncOnce(): Promise<ControlPlaneSync> {
-    const result = await this.mesh.syncControlPlane();
+    const signal = this.#closeController.signal;
+    const result = await this.mesh.syncControlPlane(signal);
+    if (result.keysChanged) {
+      this.#egressVerdicts.clear();
+    }
+    if (this.#closed) {
+      return result;
+    }
     if (result.refreshed) {
       await this.#readmitRouters();
     }
@@ -1042,54 +1113,102 @@ export class MeshSession {
       const { banned } = this.banned.reconcile(canonicalPeerIds(result.bannedPeerIds), result.fetchedAt);
       await Promise.all(banned.map((peerId) => this.#evict(peerId)));
     }
-    if (!this.#closed && this.#heldRouterIds.size < this.#wantRouters()) {
-      await this.topUpRouters().catch(() => {});
+    if (this.#closed) {
+      return result;
+    }
+    if (this.#heldRouterIds.size < this.#wantRouters()) {
+      await this.topUpRouters(signal).catch(() => {});
     }
     if (!this.#closed) {
-      void this.keepRelay().catch(() => {});
+      void this.keepRouters().catch(() => {});
     }
-    // Callers evaluate the policy too: it is what grants a provider the
-    // service it serves (requirePublish), not only what an A2A endpoint
-    // authorizes its callers with.
+    if (this.#closed) {
+      return result;
+    }
+    // The policy is what grants a provider the service it serves (requirePublish).
     try {
-      await this.syncPolicy();
+      await this.syncPolicy(signal);
     } catch (err) {
-      result.errors.push(`policy: ${err instanceof Error ? err.message : String(err)}`);
+      if (!this.#closed) {
+        result.errors.push(`policy: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     return result;
   }
 
   /** Asks for a pull soon, after a random delay so a fleet told at once does not pull at once. */
   triggerSync(): void {
-    if (this.#closed) {
+    // A triggered pull already due covers this event too, like a one-slot
+    // channel: a burst of events does not keep pushing its timer back.
+    if (this.#closed || this.#syncTriggered) {
       return;
     }
+    this.#syncTriggered = true;
     this.#scheduleSync(Math.floor(Math.random() * (this.#syncJitterMs + 1)));
   }
 
   #scheduleSync(delayMs: number): void {
     clearTimeout(this.#syncTimer);
+    const clampedDelay = Math.min(MAX_TIMEOUT_MS, Math.max(0, Number.isFinite(delayMs) ? delayMs : 0));
     this.#syncTimer = setTimeout(() => {
-      this.sync()
+      this.#syncTriggered = false;
+      const run = ++this.#syncRuns;
+      // A pull in flight may have read the control plane before this one was
+      // asked for, so it is not shared: this one starts when it ends.
+      (this.#syncing ?? Promise.resolve())
+        .catch(() => {})
+        .then(() => (this.#closed ? undefined : this.sync()))
         .catch(() => {})
         .finally(() => {
-          if (!this.#closed && this.#syncIntervalMs > 0) {
+          // A trigger that came in meanwhile keeps its own, earlier timer, and
+          // a pull queued behind this one schedules the next when it ends.
+          if (!this.#closed && this.#syncIntervalMs > 0 && !this.#syncTriggered && run === this.#syncRuns) {
             // Stretched by up to a tenth so a fleet started together does not pull together.
             this.#scheduleSync(this.#syncIntervalMs + Math.floor(Math.random() * (this.#syncIntervalMs / 10 + 1)));
           }
         });
-    }, delayMs);
+    }, clampedDelay);
     this.#syncTimer.unref?.();
   }
 
-  /** Drops a banned peer: its admission and its connections. */
-  async #evict(peerId: string): Promise<void> {
-    this.authenticatedPeers.delete(peerId);
-    try {
-      await this.node.hangUp(peerIdFromString(peerId));
-    } catch {
-      // Not connected, or already gone.
+  #purgeEgressVerdictsForPeer(peerId: string): void {
+    const prefix = `${peerId}|`;
+    for (const key of this.#egressVerdicts.keys()) {
+      if (key.startsWith(prefix)) {
+        this.#egressVerdicts.delete(key);
+      }
     }
+  }
+
+  #recordEgressVerdict(key: string, expiry: Date, nowMs: number): void {
+    this.#egressVerdicts.delete(key);
+    if (this.#egressVerdicts.size >= MAX_EGRESS_VERDICTS) {
+      for (const [k, exp] of this.#egressVerdicts) {
+        if (exp.getTime() <= nowMs) {
+          this.#egressVerdicts.delete(k);
+        }
+      }
+      while (this.#egressVerdicts.size >= MAX_EGRESS_VERDICTS) {
+        const oldest = this.#egressVerdicts.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        this.#egressVerdicts.delete(oldest);
+      }
+    }
+    this.#egressVerdicts.set(key, expiry);
+  }
+
+  /** Drops a banned peer's connections, router admission, and cached verdicts. */
+  async #evict(peerId: string): Promise<void> {
+    let canonical = peerId;
+    try {
+      canonical = canonicalPeerId(peerId);
+    } catch {
+      // Non-canonical input; still drop any matching verdicts/connections.
+    }
+    this.#purgeEgressVerdictsForPeer(canonical);
+    await this.#detachRouter(canonical);
   }
 
   /**
@@ -1136,17 +1255,18 @@ export class MeshSession {
   }
 
   /**
-   * The mesh policy rules this member evaluates for callers, as the control
-   * plane rendered them (PolicyConfigGetResponse.datalog_rules). Empty until
-   * the first control plane sync, acceptA2A() or syncPolicy().
+   * The mesh policy rules this member checks providers against, as the
+   * control plane rendered them (PolicyConfigGetResponse.datalog_rules).
+   * Empty until the first control plane sync or syncPolicy().
    */
   get policyRules(): string[] {
-    return this.#policyRules ?? [];
+    return this.#policyRulesRef.current ?? [];
   }
 
   /** Re-reads the mesh policy from the control plane. */
-  async syncPolicy(): Promise<void> {
-    this.#policyRules = await this.mesh.controlPlane.policyRules(this.mesh.identity, this.mesh.credential.biscuit);
+  async syncPolicy(signal?: AbortSignal): Promise<void> {
+    this.#policyRulesRef.current = await this.mesh.controlPlane.policyRules(this.mesh.identity, this.mesh.credential.biscuit, signal);
+    this.#egressVerdicts.clear();
   }
 
   /**
@@ -1155,7 +1275,8 @@ export class MeshSession {
    */
   async request(peer: Peer, targetService: string, path: string, options: HTTPRequestOptions = {}): Promise<HTTPResponse> {
     const conn = await this.#egressConnection(peer, targetService, options.signal);
-    return httpRequestOverStream(conn, this.biscuit, targetService, path, options);
+    const wireBiscuit = await this.#wireBiscuit();
+    return httpRequestOverStream(conn, wireBiscuit, targetService, path, options);
   }
 
   /**
@@ -1165,17 +1286,33 @@ export class MeshSession {
    */
   async #egressConnection(peer: Peer, targetService: string, signal?: AbortSignal): Promise<Connection> {
     const conn = await this.connect(peer, signal);
-    const verdict = `${conn.remotePeer.toString()}|${targetService}`;
-    const until = this.#egressVerdicts.get(verdict);
-    if (until !== undefined && until.getTime() > Date.now()) {
-      return conn;
+    const remotePeerId = conn.remotePeer.toString();
+    if (this.banned.has(remotePeerId)) {
+      throw new Error(`peer ${remotePeerId} is banned by the control plane`);
     }
-    const provider = await authenticateWithPeer(conn, this.mesh.authFrame(), this.mesh.credential.controlPlaneKeys);
+    const verdict = `${remotePeerId}|${targetService}`;
+    const nowMs = Date.now();
+    const until = this.#egressVerdicts.get(verdict);
+    if (until !== undefined) {
+      if (until.getTime() > nowMs) {
+        // Refresh insertion order for bounded LRU eviction.
+        this.#egressVerdicts.delete(verdict);
+        this.#egressVerdicts.set(verdict, until);
+        return conn;
+      }
+      this.#egressVerdicts.delete(verdict);
+    }
+    const provider = await authenticateWithPeer(conn, this.mesh.authFrame(), this.mesh.credential.controlPlaneKeys, signal);
     // Only nodes host services; a router's or an admin's credential is a member, not a provider.
     requireRole(provider, ROLE_NODE);
     await requirePublish(provider, targetService, this.policyRules);
     requireEgressLabels(provider, this.#egressRequireLabels);
-    this.#egressVerdicts.set(verdict, new Date(Date.now() + EGRESS_VERDICT_TTL_MS));
+    const verifiedAtMs = Date.now();
+    const providerExpMs = provider.expiration instanceof Date ? provider.expiration.getTime() : verifiedAtMs + EGRESS_VERDICT_TTL_MS;
+    const verdictExpiryMs = Math.min(verifiedAtMs + EGRESS_VERDICT_TTL_MS, providerExpMs);
+    if (verdictExpiryMs > verifiedAtMs) {
+      this.#recordEgressVerdict(verdict, new Date(verdictExpiryMs), verifiedAtMs);
+    }
     return conn;
   }
 
@@ -1189,61 +1326,47 @@ export class MeshSession {
     return async (input, init) => {
       const request = new Request(input, init);
       const { peerId, target } = splitMeshURL(new URL(request.url));
-      const [svcType = "", svcName = ""] = target.slice(1).split("/");
-      const conn = await this.#egressConnection(peerId, `${svcType}://${svcName}`, request.signal);
+      const targetPath = target.split("?", 1)[0] ?? target;
+      const [svcType = "", svcName = ""] = targetPath.slice(1).split("/");
+      const callerSignal = init?.signal ?? undefined;
+      // new Request() always creates a non-aborted signal even when the caller
+      // passed none; combine with CONNECT_TIMEOUT_MS so connect() keeps its
+      // own timeout while still honoring an abort on an input Request's signal.
+      const connectSignal = callerSignal ?? AbortSignal.any([request.signal, AbortSignal.timeout(CONNECT_TIMEOUT_MS)]);
+      const conn = await this.#egressConnection(peerId, `${svcType}://${svcName}`, connectSignal);
       const streamOptions: { signal?: AbortSignal } = {};
-      if (init?.signal !== undefined && init.signal !== null) {
-        streamOptions.signal = init.signal;
+      if (callerSignal !== undefined) {
+        streamOptions.signal = callerSignal;
       }
-      return fetchOverStream(conn, this.biscuit, request, streamOptions);
+      const wireBiscuit = await this.#wireBiscuit();
+      return fetchOverStream(conn, wireBiscuit, request, streamOptions);
     };
-  }
-
-  /**
-   * Makes this member's agent reachable: other members call it as
-   * `a2a://<name>` by peer ID, through a router, and the SDK answers
-   * /libp2p-http with the spec's url (an A2A server beside this process),
-   * handler or listener (in this process; an Express app with the A2A SDK's
-   * handlers is a listener). Nothing is announced: no DHT record, no
-   * catalog entry. A tool, a model or a service others should find by name
-   * is published by a agentmesh-node. Fetches the mesh policy first and keeps it
-   * current; a policy that cannot be read fails the call, since an agent
-   * without it could only authorize what callers carry in their own tokens.
-   * Returns the service target callers use. One agent per session.
-   */
-  async acceptA2A(spec: A2AEndpointSpec): Promise<string> {
-    if (this.endpoint !== undefined) {
-      throw new Error(`this session already accepts ${this.endpoint.service}`);
-    }
-    const endpoint = a2aEndpoint(spec);
-    await this.syncPolicy();
-    const providerOptions: ProviderOptions = {
-      trustedKeys: () => this.mesh.credential.controlPlaneKeys,
-      ownBiscuit: () => this.mesh.credential.biscuit,
-      policyRules: () => this.policyRules,
-      isBanned: (peerId) => this.banned.has(peerId),
-      onAuthorized: (peerId, verified) => this.authenticatedPeers.set(peerId, verified.expiration),
-    };
-    await this.node.handle(HTTP_PROTOCOL, ingressHandler(endpoint, providerOptions), HTTP_HANDLER_OPTIONS);
-    this.#policyTimer = setInterval(() => void this.syncPolicy().catch(() => {}), this.#policySyncMs);
-    this.#policyTimer.unref?.();
-    this.endpoint = endpoint;
-    return endpoint.service;
   }
 
   #scheduleRefresh(): void {
-    if (this.#closed) {
+    if (this.#closed || this.#isTaskView) {
       return;
     }
     clearTimeout(this.#refreshTimer);
     const dueMs = this.mesh.credential.expiration * 1000 - this.#refreshLeadMs - Date.now();
-    const delay = Math.max(MIN_REFRESH_DELAY_MS, dueMs);
+    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_REFRESH_DELAY_MS, dueMs));
     this.#refreshTimer = setTimeout(() => {
+      if (this.#closed) {
+        return;
+      }
+      // Delays longer than MAX_TIMEOUT_MS (~24.85 days) wake early to prevent
+      // 32-bit timer overflow; reschedule until the credential is actually due.
+      const remainingMs = this.mesh.credential.expiration * 1000 - this.#refreshLeadMs - Date.now();
+      if (remainingMs > MIN_REFRESH_DELAY_MS) {
+        this.#scheduleRefresh();
+        return;
+      }
       this.#refreshCredential().then(
         () => this.#scheduleRefresh(),
         () => {
           if (!this.#closed) {
-            this.#refreshTimer = setTimeout(() => this.#scheduleRefresh(), this.#refreshRetryMs);
+            const retryDelay = Math.min(MAX_TIMEOUT_MS, Math.max(0, this.#refreshRetryMs));
+            this.#refreshTimer = setTimeout(() => this.#scheduleRefresh(), retryDelay);
             this.#refreshTimer.unref?.();
           }
         },
@@ -1254,18 +1377,11 @@ export class MeshSession {
   }
 
   async close(): Promise<void> {
-    const announced = this.#announced.length > 0 && !this.#closed && !this.#isTaskView;
     this.#closed = true;
+    this.#closeController.abort();
     clearTimeout(this.#refreshTimer);
     clearTimeout(this.#syncTimer);
-    clearInterval(this.#policyTimer);
-    clearInterval(this.#relayTimer);
-    clearInterval(this.#announceTimer);
-    if (announced) {
-      // Best effort: the record expires on its own within the record TTL.
-      await withdraw(this.#directoryRouters(), await peerKey(this.peerId), AbortSignal.timeout(WITHDRAW_TIMEOUT_MS)).catch(() => {});
-      this.#announced = [];
-    }
+    clearInterval(this.#routerTimer);
     if (!this.#isTaskView) {
       await this.node.stop();
     }
@@ -1467,8 +1583,9 @@ export async function joinMesh(mesh: AgentMesh, options: JoinOptions = {}, timeo
   // persisted, and the sync that would have brought the new key runs only
   // once joined. Best effort; the stored credential serves when the control
   // plane cannot be reached.
+  let preJoinSync: ControlPlaneSync | undefined;
   try {
-    await mesh.syncControlPlane(AbortSignal.any([signal, AbortSignal.timeout(JOIN_SYNC_TIMEOUT_MS)]));
+    preJoinSync = await mesh.syncControlPlane(AbortSignal.any([signal, AbortSignal.timeout(JOIN_SYNC_TIMEOUT_MS)]));
   } catch {
     // Joining goes on with what the credential holds, unless the caller
     // stopped the join while the control plane kept it waiting.
@@ -1486,30 +1603,23 @@ export async function joinMesh(mesh: AgentMesh, options: JoinOptions = {}, timeo
   }
 
   const banned = new BanSet();
+  if (preJoinSync?.bannedPeerIds !== undefined) {
+    banned.reconcile(canonicalPeerIds(preJoinSync.bannedPeerIds), preJoinSync.fetchedAt);
+  }
   const node = await createMeshHost(mesh.identity, { ...options, banned });
-  const authenticatedPeers = new Map<string, Date>();
   let session: MeshSession | undefined;
   try {
-    await node.handle(
-      AUTH_PROTOCOL,
-      authStreamHandler({
-        ownBiscuit: () => mesh.credential.biscuit,
-        trustedKeys: () => mesh.credential.controlPlaneKeys,
-        isBanned: (peerId) => banned.has(peerId),
-        onAuthenticated: (peerId, verified) => authenticatedPeers.set(peerId, verified.expiration),
-      }),
-      AUTH_HANDLER_OPTIONS,
-    );
+    // A held router is reached directly and opens a go-away only on a direct
+    // connection, so the handler keeps refusing relayed (limited) ones.
     await node.handle(
       GOAWAY_PROTOCOL,
       goAwayStreamHandler({
         isHeldRouter: (peerId) => session?.isHeldRouter(peerId) === true,
         onGoAway: (peerId, msg, retryAfterMs) => session?.handleGoAway(peerId, msg, retryAfterMs),
       }),
-      AUTH_HANDLER_OPTIONS,
     );
 
-    session = new MeshSession(mesh, node, [], authenticatedPeers, banned, options);
+    session = new MeshSession(mesh, node, [], banned, options);
     const failures = await session.topUpRouters(signal);
     // One admitted router is enough to be on the mesh; only the caller's own
     // signal turns that into a failure.
@@ -1517,11 +1627,6 @@ export async function joinMesh(mesh: AgentMesh, options: JoinOptions = {}, timeo
       const detail = failures.length > 0 ? `:\n  ${failures.join("\n  ")}` : "";
       throw new Error(signal.aborted ? `join stopped: ${stopReason()}${detail}` : `no router admitted this member${detail}`);
     }
-    // Best effort: a router that does not take the record is a warning the
-    // next announcement retries; the member is on the mesh regardless. Under
-    // the caller's signal only: a join that ran out of its own time still
-    // announces the routers it holds.
-    await session.announce(options.signal).catch(() => {});
     return session;
   } catch (err) {
     if (session !== undefined) {
@@ -1539,6 +1644,31 @@ function errorText(err: unknown): string {
     return err.errors.map(errorText).join("; ");
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Combines an optional outer abort signal with a per-step timeout. */
+function boundSignal(outer: AbortSignal | undefined, ms: number): AbortSignal {
+  const timeout = AbortSignal.timeout(ms);
+  return outer === undefined ? timeout : AbortSignal.any([outer, timeout]);
+}
+
+/** Sleeps without keeping the process alive, resolving early if signal aborts. */
+function sleepUnref(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /** The peer a multiaddr ends at, in canonical form: its trailing `/p2p/<id>`, or undefined for a relay address with no target yet. */
