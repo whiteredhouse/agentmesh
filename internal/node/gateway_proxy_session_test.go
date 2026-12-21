@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -833,6 +834,68 @@ func TestScopedProxyDecisionResponseStatus(t *testing.T) {
 				t.Fatalf("a second decision was reported: %+v", extra)
 			default:
 			}
+		})
+	}
+}
+
+// A session whose handler does not end on revocation (here, a lookup that
+// ignores cancellation) must not hold up the revocation of other sessions
+// when the runtime closes or an owner is revoked.
+func TestScopedEgressStalledSessionDoesNotDelayOthers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		revoke func(rt *GatewayRuntime)
+	}{
+		{"Close", func(rt *GatewayRuntime) { _ = rt.Close(context.Background()) }},
+		{"RevokeProxySessions", func(rt *GatewayRuntime) { rt.RevokeProxySessions("owner") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := scopedGateway(t, unexpectedScopedDirectDial)
+			started, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			// A deferred release runs before the cleanups that revoke the
+			// sessions, also when the test fails, so none of them waits on
+			// the stalled handler.
+			defer once.Do(func() { close(release) })
+			rt.scopedDialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
+				close(started)
+				<-release
+				return nil, errors.New("released")
+			})
+			policy := ProxySessionPolicy{Owner: "owner", AllowHosts: []string{"alpha.test"}}
+			stalled, addr := scopedSession(t, rt, policy)
+			scopedSendPending(t, addr, stalled, http.MethodGet)
+			scopedWait(t, started)
+			// Map order decides which session a sequential loop revokes
+			// first, so enough others make waiting on the stalled one
+			// before them all but certain.
+			var others []ProxySession
+			for range 8 {
+				s, _ := scopedSession(t, rt, policy)
+				others = append(others, s)
+			}
+			returned := make(chan struct{})
+			go func() {
+				tc.revoke(rt)
+				close(returned)
+			}()
+			for i, s := range others {
+				select {
+				case <-s.Done:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("session %d did not drain while another session's handler was stalled", i)
+				}
+			}
+			select {
+			case <-stalled.Done:
+				t.Fatal("the stalled session drained before its handler ended")
+			case <-returned:
+				t.Fatal("revocation returned before the stalled session drained")
+			default:
+			}
+			once.Do(func() { close(release) })
+			scopedWait(t, stalled.Done)
+			scopedWait(t, returned)
 		})
 	}
 }

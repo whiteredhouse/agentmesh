@@ -668,9 +668,7 @@ func (rt *GatewayRuntime) Close(ctx context.Context) error {
 		}
 	}
 	rt.sessMu.RUnlock()
-	for _, id := range proxySessions {
-		rt.RevokeWrapSession(id)
-	}
+	rt.revokeWrapSessions(proxySessions)
 	if old != nil {
 		rt.drainAndTeardown(old)
 	}
