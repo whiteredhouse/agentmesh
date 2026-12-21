@@ -34,8 +34,6 @@ import (
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
-
-	"github.com/google/agentmesh/api"
 )
 
 // Only a synthetic address assertion. Every successful test dial is redirected
@@ -48,40 +46,48 @@ func (f scopedResolverFunc) LookupNetIP(ctx context.Context, _, host string) ([]
 	return f(ctx, host)
 }
 
-func scopedGateway(t *testing.T, dial func(context.Context, string, string) (net.Conn, error)) *GatewayRuntime {
-	return scopedGatewayWithUpstream(t, nil, dial)
+// scopedTestCeiling is the proxy-wide AllowHosts most tests run under.
+var scopedTestCeiling = []string{"alpha.test", "beta.test", "alpha.test:8443", "beta.test:8443", "metadata.google.internal", "example.com"}
+
+func scopedGateway(t *testing.T, dial func(context.Context, string, string) (net.Conn, error)) *ScopedEgressProxy {
+	return scopedGatewayWithCeiling(t, scopedTestCeiling, dial)
 }
 
-func scopedGatewayWithUpstream(t *testing.T, upstream *url.URL, dial func(context.Context, string, string) (net.Conn, error)) *GatewayRuntime {
+func scopedGatewayWithCeiling(t *testing.T, ceiling []string, dial func(context.Context, string, string) (net.Conn, error)) *ScopedEgressProxy {
+	return scopedTestProxy(t, ScopedEgressOptions{AllowHosts: ceiling}, dial)
+}
+
+func scopedGatewayWithUpstream(t *testing.T, upstream *url.URL, dial func(context.Context, string, string) (net.Conn, error)) *ScopedEgressProxy {
+	return scopedTestProxy(t, ScopedEgressOptions{AllowHosts: scopedTestCeiling, Upstream: upstream}, dial)
+}
+
+func scopedTestProxy(t *testing.T, opts ScopedEgressOptions, dial func(context.Context, string, string) (net.Conn, error)) *ScopedEgressProxy {
 	t.Helper()
-	rt, err := NewGatewayRuntime(t.Context(), GatewayRuntimeOptions{ProxyUpstream: upstream, NodeConfig: &NodeConfigComplete{Gateway: api.GatewayConfig{
-		Mode:        "public",
-		EgressProxy: api.GatewayEgressProxyConfig{Enabled: true, AllowHosts: []string{"alpha.test", "beta.test", "alpha.test:8443", "beta.test:8443", "metadata.google.internal", "example.com"}},
-	}}})
+	p, err := NewScopedEgressProxy(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+	t.Cleanup(p.Close)
 	// All successful outbound test traffic goes to an in-process fixture.
-	rt.scopedDialer.dialDirect = dial
-	rt.scopedDialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
+	p.dialer.dialDirect = dial
+	p.dialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{scopedTestPublicIP}, nil
 	})
-	return rt
+	return p
 }
 
-func scopedSession(t *testing.T, rt *GatewayRuntime, policy ProxySessionPolicy) (ProxySession, string) {
+func scopedSession(t *testing.T, p *ScopedEgressProxy, policy ScopedEgressPolicy) (ScopedEgressSession, string) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := ln.Addr().String()
-	s, err := rt.ServeProxySession(ln, &api.CreateWrapSessionRequest{Client: "test", EnableProxy: true}, policy)
+	s, err := p.ServeSession(ln, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { rt.RevokeWrapSession(s.ID) })
+	t.Cleanup(func() { p.RevokeSession(s.ID) })
 	return s, addr
 }
 
@@ -102,35 +108,40 @@ func scopedStatus(t *testing.T, c *http.Client, target string, want int) {
 	}
 }
 
-func TestProxySessionPolicyAndListener(t *testing.T) {
+func TestScopedEgressPolicyAndListener(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") }))
 	t.Cleanup(site.Close)
-	rt := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
+	p := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", site.Listener.Addr().String())
 	})
 	allow := []string{"alpha.test"}
-	a, addrA := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: allow})
-	b, addrB := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"beta.test"}})
+	a, addrA := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: allow})
+	b, addrB := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"beta.test"}})
 	allow[0] = "beta.test"
 	scopedStatus(t, scopedClient(addrA, a.Credential), "http://alpha.test/", 200)
 	scopedStatus(t, scopedClient(addrA, a.Credential), "http://beta.test/", 403)
 	scopedStatus(t, scopedClient(addrA, b.Credential), "http://beta.test/", 407)
 	scopedStatus(t, scopedClient(addrB, b.Credential), "http://beta.test/", 200)
 	scopedStatus(t, scopedClient(addrB, ""), "http://beta.test/", 407)
-	// The native credential is also restricted to its attached listener.
-	r := httptest.NewRequest(http.MethodGet, "http://alpha.test/", nil)
-	r.Header.Set("Proxy-Authorization", "Bearer "+a.Credential)
-	w := httptest.NewRecorder()
-	withGatewayProxy(rt, "", http.NotFoundHandler()).ServeHTTP(w, r)
-	if w.Code != http.StatusProxyAuthRequired {
-		t.Fatalf("scoped credential on the shared handler got %d, want 407", w.Code)
+	// Only Basic with a non-empty password carries the credential.
+	for _, header := range []string{"Bearer " + a.Credential, "Basic " + base64.StdEncoding.EncodeToString([]byte(a.Credential))} {
+		r := httptest.NewRequest(http.MethodGet, "http://alpha.test/", nil)
+		r.Header.Set("Proxy-Authorization", header)
+		w := httptest.NewRecorder()
+		p.mu.Lock()
+		session := p.sessions[a.ID]
+		p.mu.Unlock()
+		session.ServeHTTP(w, r)
+		if w.Code != http.StatusProxyAuthRequired {
+			t.Errorf("Proxy-Authorization %q got %d, want 407", strings.Fields(header)[0], w.Code)
+		}
 	}
-	empty, emptyAddr := scopedSession(t, rt, ProxySessionPolicy{})
+	empty, emptyAddr := scopedSession(t, p, ScopedEgressPolicy{})
 	// Even if the node allows a host, an empty session policy denies it.
 	scopedStatus(t, scopedClient(emptyAddr, empty.Credential), "http://alpha.test/", 403)
 }
 
-func scopedTunnel(t *testing.T, addr string, s ProxySession) (net.Conn, *bufio.Reader) {
+func scopedTunnel(t *testing.T, addr string, s ScopedEgressSession) (net.Conn, *bufio.Reader) {
 	t.Helper()
 	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
@@ -184,15 +195,15 @@ func scopedWait(t *testing.T, done <-chan struct{}) {
 	}
 }
 
-func TestProxySessionRevokesOnlyItsTunnels(t *testing.T) {
+func TestScopedEgressSessionRevokesOnlyItsTunnels(t *testing.T) {
 	closed := make(chan chan struct{}, 2)
-	rt := scopedGateway(t, scopedEchoDial(closed))
+	p := scopedGateway(t, scopedEchoDial(closed))
 	sessionsBefore := scopedSessionGauge(t)
-	policy := ProxySessionPolicy{AllowHosts: []string{"alpha.test:8443"}}
-	a, addrA := scopedSession(t, rt, policy)
-	b, addrB := scopedSession(t, rt, policy)
+	policy := ScopedEgressPolicy{AllowHosts: []string{"alpha.test:8443"}}
+	a, addrA := scopedSession(t, p, policy)
+	b, addrB := scopedSession(t, p, policy)
 	if got := scopedSessionGauge(t) - sessionsBefore; got != 2 {
-		t.Fatalf("agentmesh_gateway_scoped_proxy_sessions grew by %v after two sessions, want 2", got)
+		t.Fatalf("agentmesh_scoped_egress_sessions grew by %v after two sessions, want 2", got)
 	}
 	ca, ra := scopedTunnel(t, addrA, a)
 	scopedPing(t, ca, ra)
@@ -202,7 +213,7 @@ func TestProxySessionRevokesOnlyItsTunnels(t *testing.T) {
 	bClosed := <-closed
 	var revokes sync.WaitGroup
 	for range 4 {
-		revokes.Go(func() { rt.RevokeWrapSession(a.ID) })
+		revokes.Go(func() { p.RevokeSession(a.ID) })
 	}
 	revokes.Wait()
 	scopedWait(t, a.Done)
@@ -215,29 +226,29 @@ func TestProxySessionRevokesOnlyItsTunnels(t *testing.T) {
 		t.Fatal("revoked listener remained open")
 	}
 	if got := scopedSessionGauge(t) - sessionsBefore; got != 1 {
-		t.Fatalf("agentmesh_gateway_scoped_proxy_sessions is %v above its start after one revoke, want 1", got)
+		t.Fatalf("agentmesh_scoped_egress_sessions is %v above its start after one revoke, want 1", got)
 	}
 	scopedPing(t, cb, rb)
-	rt.RevokeWrapSession(b.ID)
+	p.RevokeSession(b.ID)
 	scopedWait(t, bClosed)
 	if got := scopedSessionGauge(t) - sessionsBefore; got != 0 {
-		t.Fatalf("agentmesh_gateway_scoped_proxy_sessions is %v above its start after both revokes, want 0", got)
+		t.Fatalf("agentmesh_scoped_egress_sessions is %v above its start after both revokes, want 0", got)
 	}
 }
 
 func scopedSessionGauge(t *testing.T) float64 {
 	t.Helper()
 	var m dto.Metric
-	if err := scopedProxySessions.Write(&m); err != nil {
-		t.Fatalf("read agentmesh_gateway_scoped_proxy_sessions: %v", err)
+	if err := scopedEgressSessions.Write(&m); err != nil {
+		t.Fatalf("read agentmesh_scoped_egress_sessions: %v", err)
 	}
 	return m.GetGauge().GetValue()
 }
 
-func TestProxySessionDeadline(t *testing.T) {
+func TestScopedEgressSessionDeadline(t *testing.T) {
 	closed := make(chan chan struct{}, 1)
-	rt := scopedGateway(t, scopedEchoDial(closed))
-	s, addr := scopedSession(t, rt, ProxySessionPolicy{
+	p := scopedGateway(t, scopedEchoDial(closed))
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{
 		AllowHosts: []string{"alpha.test:8443"}, Deadline: time.Now().Add(time.Second),
 	})
 	c, br := scopedTunnel(t, addr, s)
@@ -247,11 +258,11 @@ func TestProxySessionDeadline(t *testing.T) {
 	scopedWait(t, remoteClosed)
 }
 
-func TestProxySessionExpiredAtServe(t *testing.T) {
-	rt := scopedGateway(t, func(context.Context, string, string) (net.Conn, error) {
+func TestScopedEgressSessionExpiredAtServe(t *testing.T) {
+	p := scopedGateway(t, func(context.Context, string, string) (net.Conn, error) {
 		return nil, fmt.Errorf("unexpected dial")
 	})
-	s, addr := scopedSession(t, rt, ProxySessionPolicy{Deadline: time.Now().Add(-time.Second)})
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{Deadline: time.Now().Add(-time.Second)})
 	scopedWait(t, s.Done)
 	if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
 		_ = c.Close()
@@ -259,7 +270,7 @@ func TestProxySessionExpiredAtServe(t *testing.T) {
 	}
 }
 
-func TestProxySessionRevokesForwardedResponse(t *testing.T) {
+func TestScopedEgressSessionRevokesForwardedResponse(t *testing.T) {
 	started, ended := make(chan struct{}), make(chan struct{})
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
@@ -269,10 +280,10 @@ func TestProxySessionRevokesForwardedResponse(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	t.Cleanup(site.Close)
-	rt := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
+	p := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", site.Listener.Addr().String())
 	})
-	s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"alpha.test"}})
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"alpha.test"}})
 	clientDone := make(chan struct{})
 	go func() {
 		defer close(clientDone)
@@ -283,22 +294,22 @@ func TestProxySessionRevokesForwardedResponse(t *testing.T) {
 		}
 	}()
 	scopedWait(t, started)
-	rt.RevokeWrapSession(s.ID)
+	p.RevokeSession(s.ID)
 	scopedWait(t, ended)
 	scopedWait(t, clientDone)
 }
 
-func TestProxySessionEndsForwardDial(t *testing.T) {
+func TestScopedEgressSessionEndsForwardDial(t *testing.T) {
 	for _, revoke := range []bool{false, true} {
 		t.Run(fmt.Sprintf("revoke=%t", revoke), func(t *testing.T) {
 			started, ended := make(chan struct{}), make(chan struct{})
-			rt := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
+			p := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
 				close(started)
 				<-ctx.Done()
 				close(ended)
 				return nil, ctx.Err()
 			})
-			s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"alpha.test"}})
+			s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"alpha.test"}})
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://alpha.test/", nil)
@@ -315,7 +326,7 @@ func TestProxySessionEndsForwardDial(t *testing.T) {
 			}()
 			scopedWait(t, started)
 			if revoke {
-				rt.RevokeWrapSession(s.ID)
+				p.RevokeSession(s.ID)
 				select {
 				case <-ended:
 				default:
@@ -334,18 +345,18 @@ func TestScopedEgressAddressPolicyAndAudit(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") }))
 	t.Cleanup(site.Close)
 	dialed := make(chan string, 8)
-	rt := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
+	p := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
 		dialed <- address
 		return (&net.Dialer{}).DialContext(ctx, "tcp", site.Listener.Addr().String())
 	})
-	decisions := make(chan ProxyDecision, 8)
-	rt.proxyDecisionLog = func(d ProxyDecision) { decisions <- d }
-	allowedBefore := counterValue(t, scopedProxyDecisionsTotal.WithLabelValues("allow", "allowed"))
-	refusedBefore := counterValue(t, scopedProxyDecisionsTotal.WithLabelValues("deny", "dial_refused"))
-	metadataBefore := counterValue(t, scopedProxyDecisionsTotal.WithLabelValues("deny", "cloud_metadata_denied"))
+	decisions := make(chan ScopedEgressDecision, 8)
+	p.onDecision = func(d ScopedEgressDecision) { decisions <- d }
+	allowedBefore := counterValue(t, scopedEgressDecisionsTotal.WithLabelValues("allow", "allowed"))
+	refusedBefore := counterValue(t, scopedEgressDecisionsTotal.WithLabelValues("deny", "dial_refused"))
+	metadataBefore := counterValue(t, scopedEgressDecisionsTotal.WithLabelValues("deny", "cloud_metadata_denied"))
 	var mu sync.Mutex
 	lookups := map[string]int{}
-	rt.scopedDialer.resolver = scopedResolverFunc(func(ctx context.Context, host string) ([]netip.Addr, error) {
+	p.dialer.resolver = scopedResolverFunc(func(ctx context.Context, host string) ([]netip.Addr, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		lookups[host]++
@@ -354,7 +365,7 @@ func TestScopedEgressAddressPolicyAndAudit(t *testing.T) {
 		}
 		return []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil
 	})
-	s, addr := scopedSession(t, rt, ProxySessionPolicy{
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{
 		Owner: "owner-A", Labels: map[string]string{"workload": "w-A"},
 		AllowHosts: []string{"alpha.test", "beta.test", "metadata.google.internal"},
 	})
@@ -393,8 +404,8 @@ func TestScopedEgressAddressPolicyAndAudit(t *testing.T) {
 		{"deny", "dial_refused", refusedBefore, 2},
 		{"deny", "cloud_metadata_denied", metadataBefore, 1},
 	} {
-		if got := counterValue(t, scopedProxyDecisionsTotal.WithLabelValues(c.outcome, c.reason)) - c.before; got != c.want {
-			t.Errorf("agentmesh_gateway_scoped_proxy_decisions_total{outcome=%q,reason=%q} grew by %v, want %v", c.outcome, c.reason, got, c.want)
+		if got := counterValue(t, scopedEgressDecisionsTotal.WithLabelValues(c.outcome, c.reason)) - c.before; got != c.want {
+			t.Errorf("agentmesh_scoped_egress_decisions_total{outcome=%q,reason=%q} grew by %v, want %v", c.outcome, c.reason, got, c.want)
 		}
 	}
 	select {
@@ -405,15 +416,12 @@ func TestScopedEgressAddressPolicyAndAudit(t *testing.T) {
 }
 
 func TestScopedEgressAllowlistPorts(t *testing.T) {
-	var allow []egressAllowHost
-	for _, entry := range []string{"alpha.test", "*.beta.test", "other.test:8443"} {
-		a, err := parseEgressAllowHost(entry)
-		if err != nil {
-			t.Fatalf("parseEgressAllowHost(%q): %v", entry, err)
-		}
-		allow = append(allow, a)
+	p := scopedGatewayWithCeiling(t, []string{"alpha.test:80", "alpha.test:443", "*.beta.test", "other.test:8443"}, unexpectedScopedDirectDial)
+	allow, err := parseScopedEgressAllowHosts([]string{"alpha.test", "*.beta.test", "other.test:8443"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	scope := &proxySessionScope{allow: allow}
+	session := &scopedEgressSession{proxy: p, allow: allow}
 	for _, test := range []struct {
 		host string
 		port int
@@ -423,8 +431,12 @@ func TestScopedEgressAllowlistPorts(t *testing.T) {
 		{"sub.beta.test", 443, true}, {"beta.test", 443, false},
 		{"other.test", 8443, true}, {"other.test", 443, false},
 	} {
-		if scope.allows(test.host, test.port) != test.want {
+		req := &scopedEgressRequest{session: session}
+		if session.permits(req, test.host, test.port, 443) != test.want {
 			t.Errorf("allowlist decision for %s:%d was incorrect", test.host, test.port)
+		}
+		if !test.want && (req.refusal == nil || req.refusal.Reason != "session_host_not_allowed") {
+			t.Errorf("refusal of %s:%d = %+v, want session_host_not_allowed", test.host, test.port, req.refusal)
 		}
 	}
 }
@@ -432,10 +444,10 @@ func TestScopedEgressAllowlistPorts(t *testing.T) {
 func TestScopedEgressTLSRemainsEndToEnd(t *testing.T) {
 	site := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") }))
 	t.Cleanup(site.Close)
-	rt := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
+	p := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", site.Listener.Addr().String())
 	})
-	s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"example.com"}})
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"example.com"}})
 	tr := site.Client().Transport.(*http.Transport).Clone()
 	tr.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: addr, User: url.UserPassword("sandbox", s.Credential)})
 	defer tr.CloseIdleConnections()
@@ -446,17 +458,17 @@ func TestScopedEgressRevokeEndsLookup(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodConnect, http.MethodPost} {
 		t.Run(method, func(t *testing.T) {
 			started, ended := make(chan struct{}), make(chan struct{})
-			rt := scopedGateway(t, unexpectedScopedDirectDial)
-			rt.scopedDialer.resolver = scopedResolverFunc(func(ctx context.Context, host string) ([]netip.Addr, error) {
+			p := scopedGateway(t, unexpectedScopedDirectDial)
+			p.dialer.resolver = scopedResolverFunc(func(ctx context.Context, host string) ([]netip.Addr, error) {
 				close(started)
 				<-ctx.Done()
 				close(ended)
 				return nil, ctx.Err()
 			})
-			s, addr := scopedSession(t, rt, ProxySessionPolicy{Owner: "owner-lookup", AllowHosts: []string{"alpha.test", "alpha.test:8443"}})
+			s, addr := scopedSession(t, p, ScopedEgressPolicy{Owner: "owner-lookup", AllowHosts: []string{"alpha.test", "alpha.test:8443"}})
 			scopedSendPending(t, addr, s, method)
 			scopedWait(t, started)
-			rt.RevokeProxySessions("owner-lookup")
+			p.RevokeOwner("owner-lookup")
 			select {
 			case <-ended:
 			default:
@@ -487,128 +499,133 @@ func serveScopedLoad(c net.Conn, br *bufio.Reader, port string, done chan struct
 }
 
 func TestScopedEgressRevokeUnderLoad(t *testing.T) {
-	for _, upstreamEnabled := range []bool{false, true} {
-		t.Run(fmt.Sprintf("upstream=%t", upstreamEnabled), func(t *testing.T) {
-			closed := make(chan chan struct{}, 16)
-			var rt *GatewayRuntime
-			if upstreamEnabled {
-				ln, upstream := scopedUpstreamListener(t)
-				go func() {
-					for {
-						c, err := ln.Accept()
-						if err != nil {
-							return
-						}
-						go func() {
-							br := bufio.NewReader(c)
-							req, err := http.ReadRequest(br)
-							if err != nil {
-								_ = c.Close()
-								return
-							}
-							_, port, err := net.SplitHostPort(req.Host)
-							if err != nil {
-								_ = c.Close()
-								return
-							}
-							done := make(chan struct{})
-							closed <- done
-							if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
-								_ = c.Close()
-								close(done)
-								return
-							}
-							serveScopedLoad(c, br, port, done)
-						}()
-					}
-				}()
-				rt = scopedGatewayWithUpstream(t, upstream, unexpectedScopedDirectDial)
-			} else {
-				rt = scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
-					_, port, err := net.SplitHostPort(address)
-					if err != nil {
-						return nil, err
-					}
-					c, remote := net.Pipe()
-					done := make(chan struct{})
-					closed <- done
-					go serveScopedLoad(remote, bufio.NewReader(remote), port, done)
-					return c, nil
-				})
+	closed := make(chan chan struct{}, 16)
+	p := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		c, remote := net.Pipe()
+		done := make(chan struct{})
+		closed <- done
+		go serveScopedLoad(remote, bufio.NewReader(remote), port, done)
+		return c, nil
+	})
+	scopedRevokeUnderLoad(t, p, closed)
+}
+
+func TestScopedEgressUpstreamRevokeUnderLoad(t *testing.T) {
+	closed := make(chan chan struct{}, 16)
+	ln, upstream := scopedUpstreamListener(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
 			}
-			policy := ProxySessionPolicy{Owner: "owner-A", AllowHosts: []string{"alpha.test", "alpha.test:8443"}}
-			a, addrA := scopedSession(t, rt, policy)
-			a2, addrA2 := scopedSession(t, rt, policy)
-			policy.Owner = "owner-B"
-			b, addrB := scopedSession(t, rt, policy)
-			var aClosed []chan struct{}
-			var readers []*bufio.Reader
-			var bodies []io.ReadCloser
-			for i := range 6 {
-				s, addr := a, addrA
-				if i%2 == 0 {
-					s, addr = a2, addrA2
-				}
-				c, br := scopedTunnel(t, addr, s)
-				scopedPing(t, c, br)
-				readers = append(readers, br)
-				aClosed = append(aClosed, <-closed)
-				resp, err := scopedClient(addr, s.Credential).Get("http://alpha.test/")
+			go func() {
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
 				if err != nil {
-					t.Fatal(err)
+					_ = c.Close()
+					return
 				}
-				if _, err := io.ReadFull(resp.Body, make([]byte, 1)); err != nil {
-					t.Fatal(err)
+				_, port, err := net.SplitHostPort(req.Host)
+				if err != nil {
+					_ = c.Close()
+					return
 				}
-				bodies = append(bodies, resp.Body)
-				aClosed = append(aClosed, <-closed)
-			}
-			bc, br := scopedTunnel(t, addrB, b)
-			scopedPing(t, bc, br)
-			bClosed := <-closed
-			var revokes sync.WaitGroup
-			for range 4 {
-				revokes.Go(func() {
-					rt.RevokeProxySessions("owner-A")
-					select {
-					case <-a.Done:
-					default:
-						t.Error("revocation returned before owner A's first session closed")
-					}
-					select {
-					case <-a2.Done:
-					default:
-						t.Error("revocation returned before owner A's second session closed")
-					}
-				})
-			}
-			revokes.Wait()
-			for _, done := range aClosed {
-				scopedWait(t, done)
-			}
-			for _, reader := range readers {
-				if _, err := reader.ReadByte(); err == nil {
-					t.Error("revoked tunnel remained open")
+				done := make(chan struct{})
+				closed <- done
+				if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
+					_ = c.Close()
+					close(done)
+					return
 				}
+				serveScopedLoad(c, br, port, done)
+			}()
+		}
+	}()
+	scopedRevokeUnderLoad(t, scopedGatewayWithUpstream(t, upstream, unexpectedScopedDirectDial), closed)
+}
+
+// scopedRevokeUnderLoad holds tunnels and streamed responses open on three
+// sessions of two owners, revokes one owner concurrently, and checks that
+// exactly that owner's connections close. closed receives a channel for each
+// upstream connection, closed when that connection ends.
+func scopedRevokeUnderLoad(t *testing.T, p *ScopedEgressProxy, closed <-chan chan struct{}) {
+	t.Helper()
+	policy := ScopedEgressPolicy{Owner: "owner-A", AllowHosts: []string{"alpha.test", "alpha.test:8443"}}
+	a, addrA := scopedSession(t, p, policy)
+	a2, addrA2 := scopedSession(t, p, policy)
+	policy.Owner = "owner-B"
+	b, addrB := scopedSession(t, p, policy)
+	var aClosed []chan struct{}
+	var readers []*bufio.Reader
+	var bodies []io.ReadCloser
+	for i := range 6 {
+		s, addr := a, addrA
+		if i%2 == 0 {
+			s, addr = a2, addrA2
+		}
+		c, br := scopedTunnel(t, addr, s)
+		scopedPing(t, c, br)
+		readers = append(readers, br)
+		aClosed = append(aClosed, <-closed)
+		resp, err := scopedClient(addr, s.Credential).Get("http://alpha.test/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(resp.Body, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		bodies = append(bodies, resp.Body)
+		aClosed = append(aClosed, <-closed)
+	}
+	bc, br := scopedTunnel(t, addrB, b)
+	scopedPing(t, bc, br)
+	bClosed := <-closed
+	var revokes sync.WaitGroup
+	for range 4 {
+		revokes.Go(func() {
+			p.RevokeOwner("owner-A")
+			select {
+			case <-a.Done:
+			default:
+				t.Error("revocation returned before owner A's first session closed")
 			}
-			for _, body := range bodies {
-				_, _ = io.ReadAll(body)
-				_ = body.Close()
+			select {
+			case <-a2.Done:
+			default:
+				t.Error("revocation returned before owner A's second session closed")
 			}
-			scopedPing(t, bc, br)
-			rt.RevokeProxySessions("owner-B")
-			scopedWait(t, bClosed)
 		})
 	}
+	revokes.Wait()
+	for _, done := range aClosed {
+		scopedWait(t, done)
+	}
+	for _, reader := range readers {
+		if _, err := reader.ReadByte(); err == nil {
+			t.Error("revoked tunnel remained open")
+		}
+	}
+	for _, body := range bodies {
+		_, _ = io.ReadAll(body)
+		_ = body.Close()
+	}
+	scopedPing(t, bc, br)
+	p.RevokeOwner("owner-B")
+	scopedWait(t, bClosed)
 }
 
 func TestScopedEgressDeadlineRevokeRace(t *testing.T) {
-	rt := scopedGateway(t, unexpectedScopedDirectDial)
+	p := scopedGateway(t, unexpectedScopedDirectDial)
 	for i := range 30 {
-		s, addr := scopedSession(t, rt, ProxySessionPolicy{Deadline: time.Now().Add(time.Duration(i%3-1) * time.Microsecond)})
+		s, addr := scopedSession(t, p, ScopedEgressPolicy{Deadline: time.Now().Add(time.Duration(i%3-1) * time.Microsecond)})
 		var wg sync.WaitGroup
 		for range 3 {
-			wg.Go(func() { rt.RevokeWrapSession(s.ID) })
+			wg.Go(func() { p.RevokeSession(s.ID) })
 		}
 		wg.Wait()
 		scopedWait(t, s.Done)
@@ -619,7 +636,7 @@ func TestScopedEgressDeadlineRevokeRace(t *testing.T) {
 	}
 }
 
-func TestScopedGatewayPreservesAdministratorPorts(t *testing.T) {
+func TestScopedEgressCeilingKeepsGatewayPorts(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -634,16 +651,15 @@ func TestScopedGatewayPreservesAdministratorPorts(t *testing.T) {
 			for _, explicit := range []bool{false, true} {
 				t.Run(fmt.Sprintf("explicit=%t", explicit), func(t *testing.T) {
 					var dials atomic.Int32
-					rt := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
-						dials.Add(1)
-						return (&net.Dialer{}).DialContext(ctx, "tcp", site.Listener.Addr().String())
-					})
 					allow, status := "alpha.test", http.StatusForbidden
 					if explicit {
 						allow, status = tc.explicit, http.StatusOK
 					}
-					rt.nodeConfig.Gateway.EgressProxy.AllowHosts = []string{allow}
-					s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"alpha.test"}})
+					p := scopedGatewayWithCeiling(t, []string{allow}, func(ctx context.Context, network, address string) (net.Conn, error) {
+						dials.Add(1)
+						return (&net.Dialer{}).DialContext(ctx, "tcp", site.Listener.Addr().String())
+					})
+					s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"alpha.test"}})
 					if tc.method == http.MethodGet {
 						scopedStatus(t, scopedClient(addr, s.Credential), tc.target, status)
 					} else {
@@ -676,44 +692,9 @@ func TestScopedGatewayPreservesAdministratorPorts(t *testing.T) {
 	}
 }
 
-func TestScopedSessionRejectsPIDBindingDuringRevocation(t *testing.T) {
-	rt := scopedGateway(t, unexpectedScopedDirectDial)
-	session, err := rt.PrepareProxySession(&api.CreateWrapSessionRequest{EnableProxy: true}, ProxySessionPolicy{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const initialPID, attemptedPID = 12345, 12346
-	if err := rt.BindWrapSessionPID(session.ID, initialPID); err != nil {
-		t.Fatal(err)
-	}
-	rt.sessMu.RLock()
-	scope := rt.sessions[session.ID].proxyScope
-	rt.sessMu.RUnlock()
-	if !scope.begin() {
-		t.Fatal("could not hold the test session open")
-	}
-	release := sync.OnceFunc(scope.active.Done)
-	defer release()
-	revoked := make(chan struct{})
-	go func() { rt.RevokeWrapSession(session.ID); close(revoked) }()
-	// The life context is canceled only after the native revoke has cleaned up
-	// PID tracking; the held request prevents it from removing the session.
-	scopedWait(t, scope.life.Done())
-	if err := rt.BindWrapSessionPID(session.ID, attemptedPID); err == nil {
-		t.Error("PID binding to a draining session succeeded")
-	}
-	release()
-	scopedWait(t, revoked)
-	rt.sessMu.RLock()
-	defer rt.sessMu.RUnlock()
-	if rt.wrappedPIDs[initialPID] != 0 || rt.wrappedPIDs[attemptedPID] != 0 {
-		t.Errorf("stale PID tracking after revocation: %v", rt.wrappedPIDs)
-	}
-}
-
-func TestScopedGatewayRevokesOnListenerFailure(t *testing.T) {
-	rt := scopedGateway(t, unexpectedScopedDirectDial)
-	session, err := rt.PrepareProxySession(&api.CreateWrapSessionRequest{EnableProxy: true}, ProxySessionPolicy{})
+func TestScopedEgressRevokesOnListenerFailure(t *testing.T) {
+	p := scopedGateway(t, unexpectedScopedDirectDial)
+	session, err := p.PrepareSession(ScopedEgressPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +702,7 @@ func TestScopedGatewayRevokesOnListenerFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.BindProxySession(session.ID, ln); err != nil {
+	if err := p.BindSession(session.ID, ln); err != nil {
 		t.Fatal(err)
 	}
 	// Closing the underlying listener simulates unexpected permanent failure,
@@ -730,24 +711,37 @@ func TestScopedGatewayRevokesOnListenerFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	scopedWait(t, session.Done)
-	if _, ok := rt.lookupProxyToken(session.Credential); ok {
-		t.Error("listener termination left the session credential usable")
+	p.mu.Lock()
+	_, kept := p.sessions[session.ID]
+	p.mu.Unlock()
+	if kept {
+		t.Error("listener termination left the session registered")
+	}
+	replacement, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.BindSession(session.ID, replacement); err == nil {
+		t.Error("a revoked session was bound to a new listener")
 	}
 }
 
-func TestProxySessionRejectsMalformedAllowHosts(t *testing.T) {
-	rt := scopedGateway(t, unexpectedScopedDirectDial)
+func TestScopedEgressSessionRejectsMalformedAllowHosts(t *testing.T) {
+	if _, err := NewScopedEgressProxy(ScopedEgressOptions{AllowHosts: []string{"alpha.test", "bad host"}}); err == nil || !strings.Contains(err.Error(), "allow_hosts[1]") {
+		t.Errorf("NewScopedEgressProxy accepted a malformed ceiling (err %v), want an error naming allow_hosts[1]", err)
+	}
+	p := scopedGateway(t, unexpectedScopedDirectDial)
 	for _, entry := range []string{"", "bad host", "alpha.test:0", "alpha.test:http", "*.", "a.*.test", "http://alpha.test"} {
-		_, err := rt.PrepareProxySession(&api.CreateWrapSessionRequest{EnableProxy: true}, ProxySessionPolicy{AllowHosts: []string{"alpha.test", entry}})
+		_, err := p.PrepareSession(ScopedEgressPolicy{AllowHosts: []string{"alpha.test", entry}})
 		if err == nil || !strings.Contains(err.Error(), "allow_hosts[1]") {
-			t.Errorf("PrepareProxySession accepted allow_hosts entry %q (err %v), want an error naming allow_hosts[1]", entry, err)
+			t.Errorf("PrepareSession accepted allow_hosts entry %q (err %v), want an error naming allow_hosts[1]", entry, err)
 		}
 	}
-	rt.sessMu.RLock()
-	n := len(rt.sessions)
-	rt.sessMu.RUnlock()
+	p.mu.Lock()
+	n := len(p.sessions)
+	p.mu.Unlock()
 	if n != 0 {
-		t.Fatalf("refused preparations left %d wrap sessions, want 0", n)
+		t.Fatalf("refused preparations left %d sessions, want 0", n)
 	}
 }
 
@@ -755,16 +749,16 @@ func TestProxySessionRejectsMalformedAllowHosts(t *testing.T) {
 // client was told "200 Connection Established": the decision is a 403, and
 // the response the client saw is reported separately as 200.
 func TestScopedEgressSNIRefusalReportsResponseStatus(t *testing.T) {
-	rt := scopedGateway(t, unexpectedScopedDirectDial)
-	rt.scopedDialer.dialDirect = func(ctx context.Context, _, _ string) (net.Conn, error) {
+	p := scopedGateway(t, unexpectedScopedDirectDial)
+	p.dialer.dialDirect = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		client, server := net.Pipe()
 		t.Cleanup(func() { _ = server.Close() })
 		go func() { _, _ = io.Copy(io.Discard, server) }()
 		return client, nil
 	}
-	decisions := make(chan ProxyDecision, 4)
-	rt.proxyDecisionLog = func(d ProxyDecision) { decisions <- d }
-	s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"example.com"}})
+	decisions := make(chan ScopedEgressDecision, 4)
+	p.onDecision = func(d ScopedEgressDecision) { decisions <- d }
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"example.com"}})
 	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -791,40 +785,39 @@ func TestScopedEgressSNIRefusalReportsResponseStatus(t *testing.T) {
 // A decision reports the status line that was written to the client: 0 when
 // the request ended before any was, the refusal once it was written, and 200
 // for a tunnel refused after "200 Connection Established".
-func TestScopedProxyDecisionResponseStatus(t *testing.T) {
-	rt := scopedGateway(t, unexpectedScopedDirectDial)
-	decisions := make(chan ProxyDecision, 1)
-	rt.proxyDecisionLog = func(d ProxyDecision) { decisions <- d }
-	scope := &proxySessionScope{sessionID: "ws_test", owner: "o"}
+func TestScopedEgressDecisionResponseStatus(t *testing.T) {
+	p := scopedGateway(t, unexpectedScopedDirectDial)
+	decisions := make(chan ScopedEgressDecision, 1)
+	p.onDecision = func(d ScopedEgressDecision) { decisions <- d }
+	session := &scopedEgressSession{proxy: p, id: "es_test", owner: "o"}
 	for _, tc := range []struct {
 		name                     string
-		run                      func(ctx context.Context, w http.ResponseWriter)
+		run                      func(req *scopedEgressRequest, w http.ResponseWriter)
 		wantStatus, wantResponse int
 		wantReason               string
 	}{
-		{name: "ended before any status", run: func(context.Context, http.ResponseWriter) {},
+		{name: "ended before any status", run: func(*scopedEgressRequest, http.ResponseWriter) {},
 			wantStatus: http.StatusBadGateway, wantResponse: 0, wantReason: "request_ended"},
-		{name: "refusal written", run: func(ctx context.Context, w http.ResponseWriter) {
-			rt.recordScopedProxyDecision(ctx, "alpha.test:443", http.StatusForbidden, false, "session_host_not_allowed")
+		{name: "refusal written", run: func(req *scopedEgressRequest, w http.ResponseWriter) {
+			req.deny(http.StatusForbidden, "session_host_not_allowed")
 			refuse(w, http.StatusForbidden, "denied", proxyStatusDenied)
 		}, wantStatus: http.StatusForbidden, wantResponse: http.StatusForbidden, wantReason: "session_host_not_allowed"},
-		{name: "refusal never written", run: func(ctx context.Context, w http.ResponseWriter) {
-			rt.recordScopedProxyDecision(ctx, "alpha.test:443", http.StatusBadGateway, false, "dial_refused")
+		{name: "refusal never written", run: func(req *scopedEgressRequest, w http.ResponseWriter) {
+			req.deny(http.StatusBadGateway, "dial_refused")
 		}, wantStatus: http.StatusBadGateway, wantResponse: 0, wantReason: "dial_refused"},
-		{name: "refused after the tunnel was established", run: func(ctx context.Context, w http.ResponseWriter) {
-			markProxyTunnelEstablished(ctx)
-			rt.recordScopedProxyDecision(ctx, "alpha.test:443", http.StatusForbidden, false, "sni_mismatch")
+		{name: "refused after the tunnel was established", run: func(req *scopedEgressRequest, w http.ResponseWriter) {
+			req.sent = http.StatusOK
+			req.deny(http.StatusForbidden, "sni_mismatch")
 		}, wantStatus: http.StatusForbidden, wantResponse: http.StatusOK, wantReason: "sni_mismatch"},
-		{name: "allowed after the status was written", run: func(ctx context.Context, w http.ResponseWriter) {
+		{name: "allowed after the status was written", run: func(req *scopedEgressRequest, w http.ResponseWriter) {
 			w.WriteHeader(http.StatusTeapot)
-			rt.recordScopedProxyDecision(ctx, "alpha.test:80", http.StatusTeapot, true, "")
+			req.allow(http.StatusTeapot)
 		}, wantStatus: http.StatusTeapot, wantResponse: http.StatusTeapot},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			audit := &proxyRequestAudit{scope: scope, method: http.MethodGet}
-			ctx := context.WithValue(t.Context(), proxySessionContextKey{}, audit)
-			tc.run(ctx, &proxyStatusWriter{ResponseWriter: httptest.NewRecorder(), audit: audit})
-			rt.finishScopedProxyRequest(audit, "alpha.test:443")
+			req := &scopedEgressRequest{session: session, method: http.MethodGet, destination: "alpha.test:443"}
+			tc.run(req, &scopedStatusWriter{ResponseWriter: httptest.NewRecorder(), req: req})
+			req.finish()
 			d := <-decisions
 			if d.Status != tc.wantStatus || d.ResponseStatus != tc.wantResponse || d.Reason != tc.wantReason {
 				t.Fatalf("decision status %d, response %d, reason %q; want %d, %d, %q", d.Status, d.ResponseStatus, d.Reason, tc.wantStatus, tc.wantResponse, tc.wantReason)
@@ -840,43 +833,43 @@ func TestScopedProxyDecisionResponseStatus(t *testing.T) {
 
 // A session whose handler does not end on revocation (here, a lookup that
 // ignores cancellation) must not hold up the revocation of other sessions
-// when the runtime closes or an owner is revoked.
+// when the proxy closes or an owner is revoked.
 func TestScopedEgressStalledSessionDoesNotDelayOthers(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		revoke func(rt *GatewayRuntime)
+		revoke func(p *ScopedEgressProxy)
 	}{
-		{"Close", func(rt *GatewayRuntime) { _ = rt.Close(context.Background()) }},
-		{"RevokeProxySessions", func(rt *GatewayRuntime) { rt.RevokeProxySessions("owner") }},
+		{"Close", (*ScopedEgressProxy).Close},
+		{"RevokeOwner", func(p *ScopedEgressProxy) { p.RevokeOwner("owner") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := scopedGateway(t, unexpectedScopedDirectDial)
+			p := scopedGateway(t, unexpectedScopedDirectDial)
 			started, release := make(chan struct{}), make(chan struct{})
 			var once sync.Once
 			// A deferred release runs before the cleanups that revoke the
 			// sessions, also when the test fails, so none of them waits on
 			// the stalled handler.
 			defer once.Do(func() { close(release) })
-			rt.scopedDialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
+			p.dialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 				close(started)
 				<-release
 				return nil, errors.New("released")
 			})
-			policy := ProxySessionPolicy{Owner: "owner", AllowHosts: []string{"alpha.test"}}
-			stalled, addr := scopedSession(t, rt, policy)
+			policy := ScopedEgressPolicy{Owner: "owner", AllowHosts: []string{"alpha.test"}}
+			stalled, addr := scopedSession(t, p, policy)
 			scopedSendPending(t, addr, stalled, http.MethodGet)
 			scopedWait(t, started)
 			// Map order decides which session a sequential loop revokes
 			// first, so enough others make waiting on the stalled one
 			// before them all but certain.
-			var others []ProxySession
+			var others []ScopedEgressSession
 			for range 8 {
-				s, _ := scopedSession(t, rt, policy)
+				s, _ := scopedSession(t, p, policy)
 				others = append(others, s)
 			}
 			returned := make(chan struct{})
 			go func() {
-				tc.revoke(rt)
+				tc.revoke(p)
 				close(returned)
 			}()
 			for i, s := range others {

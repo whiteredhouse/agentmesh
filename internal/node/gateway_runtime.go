@@ -26,7 +26,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,8 +95,6 @@ type wrapSession struct {
 	restrictRemoteMCP bool
 	createdAt         time.Time
 	expiresAt         time.Time
-	proxyScope        *proxySessionScope
-	proxyRevoking     bool
 }
 
 // wrapSessionSnapshot is an immutable value copy of a wrapSession's routing
@@ -109,7 +106,6 @@ type wrapSessionSnapshot struct {
 	pinnedProvider    string
 	pinnedModel       string
 	restrictRemoteMCP bool
-	proxyScope        *proxySessionScope
 }
 
 // GatewayRuntime owns the local-first LLM gateway, usage ledger, capability-scoped
@@ -135,8 +131,6 @@ type GatewayRuntime struct {
 	sink             usage.Sink
 	pricer           *usage.Pricer
 	forwardTransport *http.Transport
-	scopedDialer     *scopedEgressDialer
-	proxyDecisionLog func(ProxyDecision)
 
 	attachFn func(ctx context.Context, req *api.GatewayMeshAttachRequest) (*AgentMeshNode, error)
 
@@ -176,11 +170,6 @@ type GatewayRuntimeOptions struct {
 	AttachFn      func(ctx context.Context, req *api.GatewayMeshAttachRequest) (*AgentMeshNode, error)
 	UsePresets    bool
 	ProbeOllama   bool
-	// ProxyUpstream is a trusted node-wide upstream HTTP proxy for scoped egress.
-	ProxyUpstream *url.URL
-	// ProxyDecisionLog receives scoped egress decisions concurrently. It must
-	// return promptly without waiting on the gateway or a proxy session.
-	ProxyDecisionLog func(ProxyDecision)
 }
 
 // NewGatewayRuntime initializes the local-first gateway runtime. InitialNode
@@ -194,10 +183,6 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 	}
 	if opts.NodeConfig == nil {
 		opts.NodeConfig = &NodeConfigComplete{}
-	}
-	scopedDialer, err := newScopedEgressDialer(opts.ProxyUpstream)
-	if err != nil {
-		return nil, err
 	}
 
 	gwCfg := opts.NodeConfig.Gateway
@@ -268,18 +253,16 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 	effPolicy := api.EffectiveGatewayPolicy(opts.ManagedPolicy, cpPolicy)
 
 	rt := &GatewayRuntime{
-		baseCtx:          ctx,
-		dataDir:          opts.DataDir,
-		homeDir:          opts.HomeDir,
-		store:            opts.Store,
-		nodeConfig:       opts.NodeConfig,
-		managedPolicy:    opts.ManagedPolicy,
-		ledger:           ledger,
-		otlp:             otlpSink,
-		sink:             sink,
-		pricer:           pricer,
-		scopedDialer:     scopedDialer,
-		proxyDecisionLog: opts.ProxyDecisionLog,
+		baseCtx:       ctx,
+		dataDir:       opts.DataDir,
+		homeDir:       opts.HomeDir,
+		store:         opts.Store,
+		nodeConfig:    opts.NodeConfig,
+		managedPolicy: opts.ManagedPolicy,
+		ledger:        ledger,
+		otlp:          otlpSink,
+		sink:          sink,
+		pricer:        pricer,
 		forwardTransport: &http.Transport{
 			DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
 				return dialSafeEgressTCP(dialCtx, addr, false)
@@ -660,15 +643,6 @@ func (rt *GatewayRuntime) Close(ctx context.Context) error {
 	rt.mesh = nil
 	rt.meshMu.Unlock()
 	rt.attachMu.Unlock()
-	rt.sessMu.RLock()
-	var proxySessions []string
-	for id, ws := range rt.sessions {
-		if ws.proxyScope != nil {
-			proxySessions = append(proxySessions, id)
-		}
-	}
-	rt.sessMu.RUnlock()
-	rt.revokeWrapSessions(proxySessions)
 	if old != nil {
 		rt.drainAndTeardown(old)
 	}
@@ -1356,10 +1330,6 @@ func (rt *GatewayRuntime) CreateWrapSessionWithWrapperPID(req *api.CreateWrapSes
 func (rt *GatewayRuntime) purgeExpiredSessionsLocked(now time.Time) []string {
 	var evicted []string
 	for id, ws := range rt.sessions {
-		if ws.proxyScope != nil {
-			// Scoped listeners have their own deadline-driven revoke.
-			continue
-		}
 		if now.After(ws.expiresAt) {
 			delete(rt.sessions, id)
 			delete(rt.llmTokens, ws.llmTokenHash)
@@ -1397,7 +1367,7 @@ func (rt *GatewayRuntime) BindWrapSessionPID(sessionID string, pid int) error {
 	rt.sessMu.Lock()
 	evicted := rt.purgeExpiredSessionsLocked(now)
 	ws, ok := rt.sessions[sessionID]
-	if !ok || ws.proxyRevoking {
+	if !ok {
 		rt.sessMu.Unlock()
 		for _, id := range evicted {
 			rt.gateway.EvictSession(id)
@@ -1429,16 +1399,7 @@ func (rt *GatewayRuntime) RevokeWrapSession(sessionID string) {
 	rt.sessMu.Lock()
 	ws, ok := rt.sessions[sessionID]
 	if ok {
-		if ws.proxyRevoking {
-			rt.sessMu.Unlock()
-			<-ws.proxyScope.done
-			return
-		}
-		if ws.proxyScope != nil {
-			ws.proxyRevoking = true
-		} else {
-			delete(rt.sessions, sessionID)
-		}
+		delete(rt.sessions, sessionID)
 		delete(rt.llmTokens, ws.llmTokenHash)
 		if ws.hasProxyToken {
 			delete(rt.proxyTokens, ws.proxyTokenHash)
@@ -1460,12 +1421,6 @@ func (rt *GatewayRuntime) RevokeWrapSession(sessionID string) {
 	}
 	rt.sessMu.Unlock()
 	if ok {
-		if ws.proxyScope != nil {
-			ws.proxyScope.close()
-			rt.sessMu.Lock()
-			delete(rt.sessions, sessionID)
-			rt.sessMu.Unlock()
-		}
 		rt.gateway.EvictSession(sessionID)
 		logger.Infow("Wrap Session Revoked", "session_id", sessionID)
 	}
@@ -1515,14 +1470,8 @@ func (rt *GatewayRuntime) lookupProxyToken(raw string) (wrapSessionSnapshot, boo
 	}
 	if now.After(ws.expiresAt) {
 		expiredID := ws.id
-		scoped := ws.proxyScope != nil
 		rt.sessMu.Unlock()
-		if scoped {
-			// This lookup can run inside the handler that revocation drains.
-			go rt.RevokeWrapSession(expiredID)
-		} else {
-			rt.RevokeWrapSession(expiredID)
-		}
+		rt.RevokeWrapSession(expiredID)
 		return wrapSessionSnapshot{}, false
 	}
 	snap := wrapSessionSnapshot{
@@ -1532,7 +1481,6 @@ func (rt *GatewayRuntime) lookupProxyToken(raw string) (wrapSessionSnapshot, boo
 		pinnedProvider:    ws.pinnedProvider,
 		pinnedModel:       ws.pinnedModel,
 		restrictRemoteMCP: ws.restrictRemoteMCP,
-		proxyScope:        ws.proxyScope,
 	}
 	rt.sessMu.Unlock()
 	return snap, true

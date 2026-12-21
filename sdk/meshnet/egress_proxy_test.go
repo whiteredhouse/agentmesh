@@ -209,6 +209,11 @@ func TestEgressProxyLifecycleErrors(t *testing.T) {
 		_ = upstream.Close()
 		t.Fatal("Start accepted a non-http upstream proxy")
 	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := (&EgressProxy{}).Start(ended); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start with an ended context: %v, want context.Canceled", err)
+	}
 	startEgressProxy(t, &p)
 	if err := p.Start(t.Context()); err == nil {
 		t.Fatal("a second Start succeeded")

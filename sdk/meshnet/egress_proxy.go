@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/node"
 )
 
@@ -34,20 +33,21 @@ var ErrEgressProxyClosed = errors.New("meshnet: egress proxy is closed")
 // ErrEgressProxyNotStarted is returned by EgressProxy session methods before Start.
 var ErrEgressProxyNotStarted = errors.New("meshnet: egress proxy is not started")
 
-// EgressProxy serves the node's native HTTP and CONNECT forward proxy to
-// sandboxed workloads, one listener-bound session per workload. A session's
+// EgressProxy serves an HTTP and CONNECT forward proxy to sandboxed
+// workloads, one listener-bound session per workload. A session's
 // credential is accepted only on the listener the session was bound to, its
 // destinations are a fixed subset of AllowHosts, every destination address
 // is resolved once and checked before it is dialled, and revoking the session
 // closes its listener and every connection it owns before returning.
 //
-// EgressProxy needs no mesh membership: sessions use the gateway's public
-// egress. Configure the fields before Start and do not change them after.
+// EgressProxy needs no mesh membership and starts no gateway: it is only
+// this proxy. Configure the fields before Start and do not change them after.
 type EgressProxy struct {
 	// AllowHosts is the ceiling for every session, in
-	// gateway.egress_proxy.allow_hosts syntax: a session reaches a destination
-	// only when both this list and the session's own AllowHosts match it.
-	// Empty refuses every destination.
+	// gateway.egress_proxy.allow_hosts syntax and with its port reading: an
+	// entry without a port allows 443 to CONNECT and 80 to a plain HTTP
+	// request. A session reaches a destination only when both this list and
+	// the session's own AllowHosts match it. Empty refuses every destination.
 	AllowHosts []string
 
 	// UpstreamProxy, when set, is a trusted http:// proxy that every checked
@@ -63,12 +63,11 @@ type EgressProxy struct {
 	OnDecision func(EgressDecision)
 
 	mu      sync.Mutex
-	rt      *node.GatewayRuntime
+	proxy   *node.ScopedEgressProxy
 	started bool
 	// closed is non-nil once Close or Shutdown has begun, and is closed when
-	// every session has drained; closeErr is set before that.
-	closed   chan struct{}
-	closeErr error
+	// every session has drained.
+	closed chan struct{}
 }
 
 // EgressSessionPolicy is copied when a session is prepared and never changes.
@@ -87,8 +86,8 @@ type EgressSessionPolicy struct {
 	// ServeSession refuse a malformed entry.
 	AllowHosts []string
 
-	// Deadline, when set, revokes the session at that time. Sessions never
-	// outlive the gateway's maximum wrap session lifetime.
+	// Deadline revokes the session at that time. Zero means eight hours
+	// after the session is prepared.
 	Deadline time.Time
 }
 
@@ -142,9 +141,13 @@ type EgressDecision struct {
 	Reason string
 }
 
-// Start validates the configuration and starts the proxy. Cancelling ctx
-// does not stop it: call Close.
+// Start validates the configuration and starts the proxy. It refuses a ctx
+// that has already ended; cancelling ctx later does not stop the proxy: call
+// Close.
 func (p *EgressProxy) Start(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed != nil {
@@ -153,18 +156,10 @@ func (p *EgressProxy) Start(ctx context.Context) error {
 	if p.started {
 		return errors.New("meshnet: egress proxy already started")
 	}
-	cfg, err := node.CompleteNodeConfig(api.NodeConfig{Gateway: api.GatewayConfig{
-		Mode:        "public",
-		Usage:       api.GatewayUsageConfig{Disabled: true},
-		EgressProxy: api.GatewayEgressProxyConfig{Enabled: true, AllowHosts: slices.Clone(p.AllowHosts)},
-	}})
-	if err != nil {
-		return err
-	}
-	var onDecision func(node.ProxyDecision)
+	var onDecision func(node.ScopedEgressDecision)
 	if p.OnDecision != nil {
 		report := p.OnDecision
-		onDecision = func(d node.ProxyDecision) {
+		onDecision = func(d node.ScopedEgressDecision) {
 			report(EgressDecision{
 				Owner: d.Owner, Labels: d.Labels, SessionID: d.SessionID, Method: d.Method,
 				Destination: d.Destination, Address: d.Address, Allowed: d.Allowed, Status: d.Status,
@@ -172,32 +167,27 @@ func (p *EgressProxy) Start(ctx context.Context) error {
 			})
 		}
 	}
-	var upstream *url.URL
-	if p.UpstreamProxy != nil {
-		u := *p.UpstreamProxy
-		upstream = &u
-	}
-	rt, err := node.NewGatewayRuntime(context.WithoutCancel(ctx), node.GatewayRuntimeOptions{
-		NodeConfig:       cfg,
-		ProxyUpstream:    upstream,
-		ProxyDecisionLog: onDecision,
+	proxy, err := node.NewScopedEgressProxy(node.ScopedEgressOptions{
+		AllowHosts: slices.Clone(p.AllowHosts),
+		Upstream:   p.UpstreamProxy,
+		OnDecision: onDecision,
 	})
 	if err != nil {
 		return err
 	}
-	p.rt = rt
+	p.proxy = proxy
 	p.started = true
 	return nil
 }
 
-func (p *EgressProxy) runtime() (*node.GatewayRuntime, error) {
-	rt, _, err := p.state()
-	return rt, err
+func (p *EgressProxy) sessions() (*node.ScopedEgressProxy, error) {
+	proxy, _, err := p.state()
+	return proxy, err
 }
 
-// state returns the runtime of a started proxy, or the channel that Close
-// closes once every session has drained when Close has begun.
-func (p *EgressProxy) state() (*node.GatewayRuntime, <-chan struct{}, error) {
+// state returns the node proxy of a started EgressProxy, or, once Close has
+// begun, the channel it closes when every session has drained.
+func (p *EgressProxy) state() (*node.ScopedEgressProxy, <-chan struct{}, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch {
@@ -206,7 +196,7 @@ func (p *EgressProxy) state() (*node.GatewayRuntime, <-chan struct{}, error) {
 	case !p.started:
 		return nil, nil, ErrEgressProxyNotStarted
 	}
-	return p.rt, nil, nil
+	return p.proxy, nil, nil
 }
 
 // PrepareSession creates a session before its listener exists, so the
@@ -214,11 +204,11 @@ func (p *EgressProxy) state() (*node.GatewayRuntime, <-chan struct{}, error) {
 // credential is accepted nowhere until BindSession. Revocation or the
 // deadline can end a prepared session that was never bound.
 func (p *EgressProxy) PrepareSession(policy EgressSessionPolicy) (*EgressSession, error) {
-	rt, err := p.runtime()
+	proxy, err := p.sessions()
 	if err != nil {
 		return nil, err
 	}
-	s, err := rt.PrepareProxySession(egressWrapRequest(), nodeProxyPolicy(policy))
+	s, err := proxy.PrepareSession(nodeSessionPolicy(policy))
 	if err != nil {
 		return nil, err
 	}
@@ -230,23 +220,23 @@ func (p *EgressProxy) PrepareSession(policy EgressSessionPolicy) (*EgressSession
 // one sandbox. The session owns ln from then on, and closes it even when
 // BindSession fails. If ln stops accepting, the session is revoked.
 func (p *EgressProxy) BindSession(id string, ln net.Listener) error {
-	rt, err := p.runtime()
+	proxy, err := p.sessions()
 	if err != nil {
 		_ = ln.Close()
 		return err
 	}
-	return rt.BindProxySession(id, ln)
+	return proxy.BindSession(id, ln)
 }
 
 // ServeSession prepares a session and binds it to ln in one step, for callers
 // that already have the listener.
 func (p *EgressProxy) ServeSession(ln net.Listener, policy EgressSessionPolicy) (*EgressSession, error) {
-	rt, err := p.runtime()
+	proxy, err := p.sessions()
 	if err != nil {
 		_ = ln.Close()
 		return nil, err
 	}
-	s, err := rt.ServeProxySession(ln, egressWrapRequest(), nodeProxyPolicy(policy))
+	s, err := proxy.ServeSession(ln, nodeSessionPolicy(policy))
 	if err != nil {
 		return nil, err
 	}
@@ -257,12 +247,12 @@ func (p *EgressProxy) ServeSession(ln net.Listener, policy EgressSessionPolicy) 
 // ended. Revoking an unknown or already revoked session does nothing. While
 // Close or Shutdown is running, it returns once every session has drained.
 func (p *EgressProxy) RevokeSession(id string) {
-	rt, closing, _ := p.state()
+	proxy, closing, _ := p.state()
 	switch {
 	case closing != nil:
 		<-closing
-	case rt != nil:
-		rt.RevokeWrapSession(id)
+	case proxy != nil:
+		proxy.RevokeSession(id)
 	}
 }
 
@@ -270,18 +260,18 @@ func (p *EgressProxy) RevokeSession(id string) {
 // once each has drained. An empty owner revokes nothing. While Close or
 // Shutdown is running, it returns once every session has drained.
 func (p *EgressProxy) RevokeOwner(owner string) {
-	rt, closing, _ := p.state()
+	proxy, closing, _ := p.state()
 	switch {
 	case closing != nil:
 		<-closing
-	case rt != nil:
-		rt.RevokeProxySessions(owner)
+	case proxy != nil:
+		proxy.RevokeOwner(owner)
 	}
 }
 
-// Close revokes every session and stops the proxy. It returns once every
+// Close revokes every session and stops the proxy. It returns nil once every
 // session has drained, also when another Close or Shutdown is already
-// running, and every call returns the result of stopping the proxy.
+// running.
 func (p *EgressProxy) Close() error {
 	return p.Shutdown(context.Background())
 }
@@ -297,11 +287,11 @@ func (p *EgressProxy) Shutdown(ctx context.Context) error {
 	if p.closed == nil {
 		closed := make(chan struct{})
 		p.closed = closed
-		rt := p.rt
-		p.rt = nil
+		proxy := p.proxy
+		p.proxy = nil
 		go func() {
-			if rt != nil {
-				p.closeErr = rt.Close(context.Background())
+			if proxy != nil {
+				proxy.Close()
 			}
 			close(closed)
 		}()
@@ -310,18 +300,14 @@ func (p *EgressProxy) Shutdown(ctx context.Context) error {
 	p.mu.Unlock()
 	select {
 	case <-closed:
-		return p.closeErr
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-func egressWrapRequest() *api.CreateWrapSessionRequest {
-	return &api.CreateWrapSessionRequest{Client: "meshnet-egress", EnableProxy: true}
-}
-
-func nodeProxyPolicy(policy EgressSessionPolicy) node.ProxySessionPolicy {
-	return node.ProxySessionPolicy{
+func nodeSessionPolicy(policy EgressSessionPolicy) node.ScopedEgressPolicy {
+	return node.ScopedEgressPolicy{
 		Owner:      policy.Owner,
 		Labels:     maps.Clone(policy.Labels),
 		AllowHosts: slices.Clone(policy.AllowHosts),

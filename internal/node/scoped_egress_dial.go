@@ -29,10 +29,13 @@ import (
 	"time"
 )
 
-// scopedEgressDialer is shared by the gateway's scoped sessions. Its settings
-// belong to the trusted embedding program; agents cannot change them.
+// scopedEgressDialer is shared by a ScopedEgressProxy's sessions. Its
+// settings belong to the trusted embedding program; sessions cannot change
+// them.
 type scopedEgressDialer struct {
-	resolver   egressResolver
+	resolver egressResolver
+	// upstream, when set, is a trusted HTTP proxy that every checked
+	// connection goes through, with CONNECT to the checked address.
 	upstream   *url.URL
 	dialDirect func(context.Context, string, string) (net.Conn, error)
 	dialProxy  func(context.Context, string, string) (net.Conn, error)
@@ -41,10 +44,10 @@ type scopedEgressDialer struct {
 func newScopedEgressDialer(upstream *url.URL) (*scopedEgressDialer, error) {
 	if upstream != nil {
 		if upstream.Scheme != "http" || upstream.Hostname() == "" || (upstream.Path != "" && upstream.Path != "/") || upstream.RawQuery != "" || upstream.Fragment != "" {
-			return nil, errors.New("egress upstream must be an HTTP proxy URL")
+			return nil, errors.New("scoped egress upstream must be an http:// proxy URL with no path")
 		}
-		copy := *upstream
-		upstream = &copy
+		u := *upstream
+		upstream = &u
 	}
 	direct := &net.Dialer{Control: refuseForbiddenEgressDial}
 	proxy := &net.Dialer{}
@@ -94,8 +97,9 @@ func (d *scopedEgressDialer) checked(ctx context.Context, host string, port int)
 	return checked, nil
 }
 
-// dial tries only addresses from one validated DNS answer, within the caller's
-// existing dial deadline. A definitive upstream rejection ends the attempt.
+// dial tries only addresses from one validated DNS answer, within the
+// caller's dial deadline. It returns the last address it tried. An explicit
+// refusal from the upstream proxy ends the attempt.
 func (d *scopedEgressDialer) dial(ctx context.Context, host string, port int, own func(net.Conn) (net.Conn, error)) (net.Conn, netip.AddrPort, error) {
 	checked, err := d.checked(ctx, host, port)
 	if err != nil {
@@ -131,8 +135,8 @@ func (d *scopedEgressDialer) dial(ctx context.Context, host string, port int, ow
 	return nil, attempted, lastErr
 }
 
-// open connects to a checked address. The session takes ownership before any
-// upstream handshake begins, so either cancellation or revocation can close it.
+// open connects to a checked address. The session takes ownership before
+// any upstream handshake begins, so cancellation or revocation can close it.
 func (d *scopedEgressDialer) open(ctx context.Context, checked netip.AddrPort, own func(net.Conn) (net.Conn, error)) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -177,8 +181,10 @@ func (d *scopedEgressDialer) open(ctx context.Context, checked netip.AddrPort, o
 	return &bufferedProxyConn{Conn: c, reader: reader}, nil
 }
 
-// An explicit upstream rejection (for example an authentication or policy
-// denial) is final. Only gateway reachability failures allow another checked IP.
+// upstreamConnectError is a non-200 answer to CONNECT from the upstream
+// proxy. An explicit refusal, such as an authentication or policy denial, is
+// final; only the proxy's own reachability failures allow another checked
+// address.
 type upstreamConnectError struct {
 	code   int
 	status string

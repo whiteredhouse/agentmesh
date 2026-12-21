@@ -31,6 +31,18 @@ import (
 	"time"
 )
 
+func TestScopedEgressRejectsInvalidUpstream(t *testing.T) {
+	for _, raw := range []string{"https://proxy.example:3128", "http://", "http://proxy.example/path", "http://proxy.example/?q=1", "socks5://proxy.example:1080"} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewScopedEgressProxy(ScopedEgressOptions{Upstream: u}); err == nil {
+			t.Errorf("NewScopedEgressProxy accepted upstream %q", raw)
+		}
+	}
+}
+
 func TestScopedEgressStrictAddressAndSocketChecks(t *testing.T) {
 	d, err := newScopedEgressDialer(nil)
 	if err != nil {
@@ -57,118 +69,11 @@ func TestScopedEgressStrictAddressAndSocketChecks(t *testing.T) {
 	}
 }
 
-func scopedUpstreamListener(t *testing.T) (net.Listener, *url.URL) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	return ln, &url.URL{Scheme: "http", Host: ln.Addr().String()}
-}
-
 func unexpectedScopedDirectDial(context.Context, string, string) (net.Conn, error) {
 	return nil, fmt.Errorf("unexpected direct connection")
 }
 
-func TestScopedEgressUpstreamCheckedAddress(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodConnect} {
-		t.Run(method, func(t *testing.T) {
-			ln, upstream := scopedUpstreamListener(t)
-			upstream.User = url.UserPassword("fixture", "local-secret")
-			asks := make(chan string, 1)
-			done := make(chan error, 1)
-			go func() {
-				c, err := ln.Accept()
-				if err != nil {
-					done <- err
-					return
-				}
-				defer func() { _ = c.Close() }()
-				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-				br := bufio.NewReader(c)
-				req, err := http.ReadRequest(br)
-				if err != nil || req.Method != http.MethodConnect {
-					done <- fmt.Errorf("upstream CONNECT request: %v", err)
-					return
-				}
-				wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("fixture:local-secret"))
-				if req.Header.Get("Proxy-Authorization") != wantAuth {
-					done <- fmt.Errorf("upstream credential not forwarded")
-					return
-				}
-				asks <- req.Host
-				if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
-					done <- err
-					return
-				}
-				if method == http.MethodConnect {
-					_, err = io.Copy(c, br)
-				} else {
-					inner, readErr := http.ReadRequest(br)
-					if readErr != nil || inner.Host != "alpha.test" || inner.Header.Get("Proxy-Authorization") != "" {
-						done <- fmt.Errorf("unexpected forwarded request: %v", readErr)
-						return
-					}
-					_, err = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-				}
-				done <- err
-			}()
-			rt := scopedGatewayWithUpstream(t, upstream, unexpectedScopedDirectDial)
-			s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"alpha.test", "alpha.test:8443"}})
-			port := "80"
-			if method == http.MethodConnect {
-				port = "8443"
-				c, br := scopedTunnel(t, addr, s)
-				scopedPing(t, c, br)
-				_ = c.Close()
-			} else {
-				scopedStatus(t, scopedClient(addr, s.Credential), "http://alpha.test/", http.StatusOK)
-			}
-			select {
-			case got := <-asks:
-				if got != net.JoinHostPort(scopedTestPublicIP.String(), port) {
-					t.Fatalf("upstream CONNECT target %q was not the checked address", got)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("upstream did not receive a connection")
-			}
-			rt.RevokeWrapSession(s.ID)
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("upstream fixture did not finish")
-			}
-		})
-	}
-}
-
-func scopedStalledUpstream(t *testing.T) (*url.URL, <-chan struct{}, <-chan struct{}) {
-	t.Helper()
-	ln, upstream := scopedUpstreamListener(t)
-	started, ended := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(ended)
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer func() { _ = c.Close() }()
-		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-		br := bufio.NewReader(c)
-		if _, err := http.ReadRequest(br); err != nil {
-			return
-		}
-		close(started)
-		_, _ = io.Copy(io.Discard, br)
-	}()
-	return upstream, started, ended
-}
-
-func scopedSendPending(t *testing.T, addr string, s ProxySession, method string) net.Conn {
+func scopedSendPending(t *testing.T, addr string, s ScopedEgressSession, method string) net.Conn {
 	t.Helper()
 	c, err := net.DialTimeout("tcp", addr, time.Second)
 	if err != nil {
@@ -189,34 +94,6 @@ func scopedSendPending(t *testing.T, addr string, s ProxySession, method string)
 	return c
 }
 
-func TestScopedEgressEndsUpstreamHandshake(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodConnect} {
-		for _, action := range []string{"revoke", "disconnect", "deadline"} {
-			t.Run(method+"/"+action, func(t *testing.T) {
-				upstream, started, ended := scopedStalledUpstream(t)
-				rt := scopedGatewayWithUpstream(t, upstream, unexpectedScopedDirectDial)
-				policy := ProxySessionPolicy{AllowHosts: []string{"alpha.test", "alpha.test:8443"}}
-				if action == "deadline" {
-					policy.Deadline = time.Now().Add(time.Second)
-				}
-				s, addr := scopedSession(t, rt, policy)
-				c := scopedSendPending(t, addr, s, method)
-				scopedWait(t, started)
-				switch action {
-				case "revoke":
-					rt.RevokeWrapSession(s.ID)
-					scopedWait(t, s.Done)
-				case "disconnect":
-					_ = c.Close()
-				case "deadline":
-					scopedWait(t, s.Done)
-				}
-				scopedWait(t, ended)
-			})
-		}
-	}
-}
-
 func TestScopedEgressRetriesValidatedAddresses(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -226,7 +103,7 @@ func TestScopedEgressRetriesValidatedAddresses(t *testing.T) {
 	// to the local test server and never contact the address on the internet.
 	first := netip.MustParseAddr("2001:4860:4860::8888")
 	attempts := make(chan string, 2)
-	rt := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
+	p := scopedGateway(t, func(ctx context.Context, network, address string) (net.Conn, error) {
 		attempts <- address
 		if address == net.JoinHostPort(first.String(), "80") {
 			return nil, errors.New("fixture address unavailable")
@@ -234,13 +111,13 @@ func TestScopedEgressRetriesValidatedAddresses(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", site.Listener.Addr().String())
 	})
 	var lookups atomic.Int32
-	rt.scopedDialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
+	p.dialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 		lookups.Add(1)
 		return []netip.Addr{first, scopedTestPublicIP}, nil
 	})
-	decisions := make(chan ProxyDecision, 2)
-	rt.proxyDecisionLog = func(d ProxyDecision) { decisions <- d }
-	s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"alpha.test"}})
+	decisions := make(chan ScopedEgressDecision, 2)
+	p.onDecision = func(d ScopedEgressDecision) { decisions <- d }
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"alpha.test"}})
 	scopedStatus(t, scopedClient(addr, s.Credential), "http://alpha.test/", http.StatusOK)
 	if lookups.Load() != 1 || len(attempts) != 2 {
 		t.Fatalf("lookups=%d attempts=%d, want one lookup and two dials", lookups.Load(), len(attempts))
@@ -287,6 +164,141 @@ func TestScopedEgressReservesDeadlineForAddressFallback(t *testing.T) {
 	}
 }
 
+func scopedUpstreamListener(t *testing.T) (net.Listener, *url.URL) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln, &url.URL{Scheme: "http", Host: ln.Addr().String()}
+}
+
+func TestScopedEgressUpstreamCheckedAddress(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodConnect} {
+		t.Run(method, func(t *testing.T) {
+			ln, upstream := scopedUpstreamListener(t)
+			upstream.User = url.UserPassword("fixture", "local-secret")
+			asks := make(chan string, 1)
+			done := make(chan error, 1)
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					done <- err
+					return
+				}
+				defer func() { _ = c.Close() }()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != http.MethodConnect {
+					done <- fmt.Errorf("upstream CONNECT request: %v", err)
+					return
+				}
+				wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("fixture:local-secret"))
+				if req.Header.Get("Proxy-Authorization") != wantAuth {
+					done <- fmt.Errorf("upstream credential not forwarded")
+					return
+				}
+				asks <- req.Host
+				if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
+					done <- err
+					return
+				}
+				if method == http.MethodConnect {
+					_, err = io.Copy(c, br)
+				} else {
+					inner, readErr := http.ReadRequest(br)
+					if readErr != nil || inner.Host != "alpha.test" || inner.Header.Get("Proxy-Authorization") != "" {
+						done <- fmt.Errorf("unexpected forwarded request: %v", readErr)
+						return
+					}
+					_, err = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+				}
+				done <- err
+			}()
+			p := scopedGatewayWithUpstream(t, upstream, unexpectedScopedDirectDial)
+			s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"alpha.test", "alpha.test:8443"}})
+			port := "80"
+			if method == http.MethodConnect {
+				port = "8443"
+				c, br := scopedTunnel(t, addr, s)
+				scopedPing(t, c, br)
+				_ = c.Close()
+			} else {
+				scopedStatus(t, scopedClient(addr, s.Credential), "http://alpha.test/", http.StatusOK)
+			}
+			select {
+			case got := <-asks:
+				if got != net.JoinHostPort(scopedTestPublicIP.String(), port) {
+					t.Fatalf("upstream CONNECT target %q was not the checked address", got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("upstream did not receive a connection")
+			}
+			p.RevokeSession(s.ID)
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("upstream fixture did not finish")
+			}
+		})
+	}
+}
+
+func scopedStalledUpstream(t *testing.T) (*url.URL, <-chan struct{}, <-chan struct{}) {
+	t.Helper()
+	ln, upstream := scopedUpstreamListener(t)
+	started, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		br := bufio.NewReader(c)
+		if _, err := http.ReadRequest(br); err != nil {
+			return
+		}
+		close(started)
+		_, _ = io.Copy(io.Discard, br)
+	}()
+	return upstream, started, ended
+}
+
+func TestScopedEgressEndsUpstreamHandshake(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodConnect} {
+		for _, action := range []string{"revoke", "disconnect", "deadline"} {
+			t.Run(method+"/"+action, func(t *testing.T) {
+				upstream, started, ended := scopedStalledUpstream(t)
+				p := scopedGatewayWithUpstream(t, upstream, unexpectedScopedDirectDial)
+				policy := ScopedEgressPolicy{AllowHosts: []string{"alpha.test", "alpha.test:8443"}}
+				if action == "deadline" {
+					policy.Deadline = time.Now().Add(time.Second)
+				}
+				s, addr := scopedSession(t, p, policy)
+				c := scopedSendPending(t, addr, s, method)
+				scopedWait(t, started)
+				switch action {
+				case "revoke":
+					p.RevokeSession(s.ID)
+					scopedWait(t, s.Done)
+				case "disconnect":
+					_ = c.Close()
+				case "deadline":
+					scopedWait(t, s.Done)
+				}
+				scopedWait(t, ended)
+			})
+		}
+	}
+}
+
 func TestScopedEgressUpstreamRetriesReachabilityFailuresOnly(t *testing.T) {
 	for _, tc := range []struct {
 		status, wantStatus, wantAttempts int
@@ -300,13 +312,13 @@ func TestScopedEgressUpstreamRetriesReachabilityFailuresOnly(t *testing.T) {
 			firstAddr := net.JoinHostPort(first.String(), "80")
 			secondAddr := net.JoinHostPort(scopedTestPublicIP.String(), "80")
 			attempts := make(chan string, 2)
-			rt := scopedGatewayWithUpstream(t, &url.URL{Scheme: "http", Host: "fixture.invalid:8080"}, unexpectedScopedDirectDial)
+			p := scopedGatewayWithUpstream(t, &url.URL{Scheme: "http", Host: "fixture.invalid:8080"}, unexpectedScopedDirectDial)
 			var lookups atomic.Int32
-			rt.scopedDialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
+			p.dialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 				lookups.Add(1)
 				return []netip.Addr{first, scopedTestPublicIP}, nil
 			})
-			rt.scopedDialer.dialProxy = func(context.Context, string, string) (net.Conn, error) {
+			p.dialer.dialProxy = func(context.Context, string, string) (net.Conn, error) {
 				c, remote := net.Pipe()
 				go func() {
 					defer func() { _ = remote.Close() }()
@@ -329,7 +341,7 @@ func TestScopedEgressUpstreamRetriesReachabilityFailuresOnly(t *testing.T) {
 				}()
 				return c, nil
 			}
-			s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"alpha.test"}})
+			s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"alpha.test"}})
 			scopedStatus(t, scopedClient(addr, s.Credential), "http://alpha.test/", tc.wantStatus)
 			if lookups.Load() != 1 || len(attempts) != tc.wantAttempts {
 				t.Fatalf("lookups=%d attempts=%d; want one lookup and %d attempts", lookups.Load(), len(attempts), tc.wantAttempts)
@@ -347,9 +359,9 @@ func TestScopedEgressUpstreamRetriesReachabilityFailuresOnly(t *testing.T) {
 }
 
 func TestScopedUpstreamPreservesEarlyTunnelData(t *testing.T) {
-	rt := scopedGatewayWithUpstream(t, &url.URL{Scheme: "http", Host: "fixture.invalid:8080"}, unexpectedScopedDirectDial)
+	p := scopedGatewayWithUpstream(t, &url.URL{Scheme: "http", Host: "fixture.invalid:8080"}, unexpectedScopedDirectDial)
 	fixtureDone := make(chan struct{})
-	rt.scopedDialer.dialProxy = func(ctx context.Context, network, address string) (net.Conn, error) {
+	p.dialer.dialProxy = func(ctx context.Context, network, address string) (net.Conn, error) {
 		c, remote := net.Pipe()
 		go func() {
 			defer close(fixtureDone)
@@ -367,12 +379,12 @@ func TestScopedUpstreamPreservesEarlyTunnelData(t *testing.T) {
 		}()
 		return c, nil
 	}
-	s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"alpha.test:8443"}})
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"alpha.test:8443"}})
 	c, br := scopedTunnel(t, addr, s)
 	if greeting, err := br.ReadString('\n'); err != nil || greeting != "hello\n" {
 		t.Fatalf("server-first greeting = %q, %v", greeting, err)
 	}
 	scopedPing(t, c, br)
-	rt.RevokeWrapSession(s.ID)
+	p.RevokeSession(s.ID)
 	scopedWait(t, fixtureDone)
 }

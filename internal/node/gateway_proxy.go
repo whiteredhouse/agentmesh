@@ -26,7 +26,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/agentmesh/api"
@@ -53,14 +52,8 @@ var proxyHopByHopHeaders = []string{
 // tokens (amw_proxy_) or static API tokens.
 func withGatewayProxy(rt *GatewayRuntime, staticToken string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		boundScope := sessionProxyScope(r.Context())
 		isConnect := r.Method == http.MethodConnect
 		isForwardHTTP := !isConnect && r.URL.IsAbs() && (r.URL.Scheme == "http" || r.URL.Scheme == "https")
-		if boundScope != nil && !isConnect && (!r.URL.IsAbs() || r.URL.Scheme != "http") {
-			rt.recordScopedProxyDecision(r.Context(), r.Host, http.StatusBadRequest, false, "invalid_proxy_request")
-			refuse(w, http.StatusBadRequest, "only absolute http requests and CONNECT are supported", proxyStatusDenied)
-			return
-		}
 		if !isConnect && !isForwardHTTP {
 			next.ServeHTTP(w, r)
 			return
@@ -69,8 +62,7 @@ func withGatewayProxy(rt *GatewayRuntime, staticToken string, next http.Handler)
 		// Authenticate proxy caller: accept non-wrapped Unix socket, amw_proxy_ Basic/Bearer,
 		// static token Basic/Bearer, or mesh Biscuit/JWT. Reject amw_llm_ tokens!
 		wsSnap, hasWrap, callerBiscuit, ok := authenticateProxyRequest(rt, staticToken, r)
-		if !ok || (boundScope != nil && (!hasWrap || wsSnap.proxyScope != boundScope)) || (boundScope == nil && wsSnap.proxyScope != nil) {
-			rt.recordScopedProxyDecision(r.Context(), r.Host, http.StatusProxyAuthRequired, false, "proxy_credential_mismatch")
+		if !ok {
 			w.Header().Set("Proxy-Authenticate", `Basic realm="agentmesh"`)
 			refuse(w, http.StatusProxyAuthRequired, "Proxy Authentication Required", proxyStatusDenied)
 			return
@@ -97,11 +89,6 @@ func withGatewayProxy(rt *GatewayRuntime, staticToken string, next http.Handler)
 			sessMode = api.GatewayMode_GATEWAY_MODE_MESH
 		}
 		effMode := rt.EffectiveModeForCaller(sessMode)
-		if boundScope != nil && effMode != api.GatewayMode_GATEWAY_MODE_PUBLIC {
-			rt.recordScopedProxyDecision(r.Context(), r.Host, http.StatusForbidden, false, "mode_blocked")
-			refuse(w, http.StatusForbidden, "gateway policy does not permit public sandbox egress", proxyStatusDenied)
-			return
-		}
 		if !hasWrap && len(callerBiscuit) > 0 {
 			var allowedModes []string
 			if mp := rt.getManagedPolicy(); mp != nil {
@@ -143,9 +130,6 @@ func authenticateProxyRequest(rt *GatewayRuntime, staticToken string, r *http.Re
 	if ws, ok := rt.lookupProxyToken(rawCred); ok {
 		return ws, true, nil, true
 	}
-	if sessionProxyScope(r.Context()) != nil {
-		return wrapSessionSnapshot{}, false, nil, false
-	}
 	if staticToken != "" && constantTimeEqual(rawCred, staticToken) {
 		return wrapSessionSnapshot{}, false, nil, true
 	}
@@ -163,7 +147,6 @@ func authenticateProxyRequest(rt *GatewayRuntime, staticToken string, r *http.Re
 }
 
 func extractProxyCredential(r *http.Request) string {
-	scoped := sessionProxyScope(r.Context()) != nil
 	if v := r.Header.Get("Proxy-Authorization"); v != "" {
 		scheme, rest, ok := strings.Cut(strings.TrimSpace(v), " ")
 		if ok {
@@ -171,24 +154,15 @@ func extractProxyCredential(r *http.Request) string {
 			case "basic":
 				if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rest)); err == nil {
 					_, pass, hasColon := strings.Cut(string(dec), ":")
-					if scoped && (!hasColon || pass == "") {
-						return ""
-					}
 					if hasColon && pass != "" {
 						return pass
 					}
 					return string(dec)
 				}
 			case "bearer":
-				if scoped {
-					return ""
-				}
 				return strings.TrimSpace(rest)
 			}
 		}
-	}
-	if scoped {
-		return ""
 	}
 	if v := r.Header.Get(api.HeaderMeshAuthentication); v != "" {
 		scheme, rest, ok := strings.Cut(strings.TrimSpace(v), " ")
@@ -202,27 +176,15 @@ func extractProxyCredential(r *http.Request) string {
 func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Request, effMode api.GatewayMode, sessionID, clientName string) {
 	host, port, err := parseConnectHostPort(r)
 	if err != nil {
-		rt.recordScopedProxyDecision(r.Context(), r.Host, http.StatusBadRequest, false, "invalid_host")
 		refuse(w, http.StatusBadRequest, err.Error(), proxyStatusDenied)
 		return
 	}
 	start := time.Now()
 	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
-	scope := sessionProxyScope(r.Context())
-	if scope != nil && isCloudMetadataName(host) {
-		rt.recordScopedProxyDecision(r.Context(), hostPort, http.StatusForbidden, false, "cloud_metadata_denied")
-		refuse(w, http.StatusForbidden, "cloud metadata service refused", proxyStatusDenied)
-		return
-	}
-	if scope != nil && !scope.allows(host, port) {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "session_host_not_allowed")
-		refuse(w, http.StatusForbidden, "destination outside session policy", proxyStatusDenied)
-		return
-	}
 
 	// Offline mode: block all external network egress.
 	if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZoneOnDevice, hostPort, http.StatusForbidden, "deny", "offline_mode")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZoneOnDevice, hostPort, http.StatusForbidden, "deny", "offline_mode")
 		refuse(w, http.StatusForbidden, "external egress blocked in offline mode", proxyStatusDenied)
 		return
 	}
@@ -240,28 +202,16 @@ func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Re
 	// Public or unassigned-in-Both: govern by local egress_proxy config (deny-by-default).
 	egCfg := rt.nodeConfig.Gateway.EgressProxy
 	if !egCfg.Enabled {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "egress_proxy_disabled")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "egress_proxy_disabled")
 		refuse(w, http.StatusForbidden, "local egress proxy is disabled (enable gateway.egress_proxy)", proxyStatusDenied)
 		return
 	}
 	if !egCfg.AuditOnly && !isLocalHostAllowed(host, port, 443, egCfg.AllowHosts) {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "host_not_allowed")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "host_not_allowed")
 		refuse(w, http.StatusForbidden, fmt.Sprintf("egress host %s is not in gateway.egress_proxy.allow_hosts", hostPort), proxyStatusDenied)
 		return
 	}
 
-	// A scoped request establishes its checked connection while the server still
-	// owns the client context. No tunnel data is sent before native TLS validation.
-	var upstreamConn net.Conn
-	if scope != nil {
-		upstreamConn, err = scope.dial(r.Context(), host, port)
-		if err != nil {
-			rt.recordScopedProxyDecision(r.Context(), hostPort, http.StatusBadGateway, false, "dial_refused")
-			refuse(w, http.StatusBadGateway, "checked egress dial failed", proxyStatusDestinationUnreachable)
-			return
-		}
-		defer func() { _ = upstreamConn.Close() }()
-	}
 	// Hijack CONNECT tunnel, verify TLS SNI on port 443, and dial via SSRF-safe dialSafeEgressTCP.
 	rc := http.NewResponseController(w)
 	clientConn, clientBuf, err := rc.Hijack()
@@ -274,7 +224,6 @@ func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Re
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	markProxyTunnelEstablished(r.Context())
 
 	var reader io.Reader = clientConn
 	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
@@ -290,23 +239,20 @@ func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Re
 		_ = clientConn.SetReadDeadline(time.Time{})
 		if sErr != nil {
 			logger.Warnw("Local Egress CONNECT SNI Denied", "host", host, "sni", sni, "error", sErr.Error())
-			rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "sni_mismatch")
+			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "sni_mismatch")
 			return
 		}
 		rawHello = hello
 	}
 
-	if scope == nil {
-		dialCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		upstreamConn, err = dialSafeEgressTCP(dialCtx, hostPort, false)
-		cancel()
-		if err != nil {
-			rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadGateway, "error", "dial_refused")
-			return
-		}
-		defer func() { _ = upstreamConn.Close() }()
+	dialCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	upstreamConn, dErr := dialSafeEgressTCP(dialCtx, hostPort, false)
+	cancel()
+	if dErr != nil {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadGateway, "error", "dial_refused")
+		return
 	}
-	rt.recordScopedProxyDecision(r.Context(), hostPort, http.StatusOK, true, "")
+	defer func() { _ = upstreamConn.Close() }()
 
 	// Close both ends promptly if the server/request context cancels.
 	stopCancel := context.AfterFunc(r.Context(), func() {
@@ -339,7 +285,7 @@ func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Re
 	}()
 	wg.Wait()
 
-	rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusOK, "allow", "")
+	rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusOK, "allow", "")
 }
 
 func (rt *GatewayRuntime) tryMeshConnect(w http.ResponseWriter, r *http.Request, effMode api.GatewayMode, host, hostPort string, start time.Time, sessionID, clientName string) bool {
@@ -349,7 +295,7 @@ func (rt *GatewayRuntime) tryMeshConnect(w http.ResponseWriter, r *http.Request,
 	}
 	if ms == nil || ms.node == nil {
 		if effMode == api.GatewayMode_GATEWAY_MODE_MESH {
-			rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_unavailable")
+			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_unavailable")
 			refuse(w, http.StatusServiceUnavailable, "mesh mode requires a connected Agent Mesh for egress", proxyStatusDestinationUnreachable)
 			return true
 		}
@@ -371,7 +317,7 @@ func (rt *GatewayRuntime) tryMeshConnect(w http.ResponseWriter, r *http.Request,
 	hasRemote, dErr := ms.node.hasRemoteServiceStrict(r.Context(), api.ServiceType_SERVICE_TYPE_EGRESS, host)
 	if dErr != nil {
 		logger.Warnw("Gateway BOTH Egress Discovery Failed (Fail-Closed)", "host", host, "error", dErr.Error())
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_discovery_error")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_discovery_error")
 		refuse(w, http.StatusServiceUnavailable, "mesh egress discovery failed; refusing fallback to public egress", proxyStatusDestinationUnreachable)
 		return true
 	}
@@ -386,12 +332,12 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 	start := time.Now()
 	host := api.NormalizeMeshHost(r.URL.Hostname())
 	if err := api.ValidateEgressName(host); err != nil {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_host")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_host")
 		refuse(w, http.StatusBadRequest, fmt.Sprintf("invalid forward proxy host: %v", err), proxyStatusDenied)
 		return
 	}
 	if r.URL.User != nil {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_userinfo")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_userinfo")
 		refuse(w, http.StatusBadRequest, "forward proxy URL must not include userinfo", proxyStatusDenied)
 		return
 	}
@@ -403,7 +349,7 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 	if pStr := r.URL.Port(); pStr != "" {
 		p, err := strconv.Atoi(pStr)
 		if err != nil || p < 1 || p > 65535 {
-			rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_port")
+			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_port")
 			refuse(w, http.StatusBadRequest, fmt.Sprintf("invalid forward proxy port %q", pStr), proxyStatusDenied)
 			return
 		}
@@ -411,19 +357,8 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 	}
 	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
 	if err := validateForwardProxyHostHeader(r.Host, host, port, defaultPort); err != nil {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadRequest, "deny", "host_mismatch")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadRequest, "deny", "host_mismatch")
 		refuse(w, http.StatusBadRequest, err.Error(), proxyStatusDenied)
-		return
-	}
-	scope := sessionProxyScope(r.Context())
-	if scope != nil && isCloudMetadataName(host) {
-		rt.recordScopedProxyDecision(r.Context(), hostPort, http.StatusForbidden, false, "cloud_metadata_denied")
-		refuse(w, http.StatusForbidden, "cloud metadata service refused", proxyStatusDenied)
-		return
-	}
-	if scope != nil && !scope.allows(host, port) {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "session_host_not_allowed")
-		refuse(w, http.StatusForbidden, "destination outside session policy", proxyStatusDenied)
 		return
 	}
 
@@ -432,7 +367,7 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 		if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE {
 			zone = api.TrustZoneOnDevice
 		}
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, zone, hostPort, http.StatusForbidden, "deny", "mode_blocked")
+		rt.recordEgressAudit(start, sessionID, clientName, zone, hostPort, http.StatusForbidden, "deny", "mode_blocked")
 		refuse(w, http.StatusForbidden, "plain HTTP forward proxy is forbidden in "+api.GatewayModeString(effMode)+" mode", proxyStatusDenied)
 		return
 	}
@@ -447,34 +382,12 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 
 	egCfg := rt.nodeConfig.Gateway.EgressProxy
 	if !egCfg.Enabled || (!egCfg.AuditOnly && !isLocalHostAllowed(host, port, defaultPort, egCfg.AllowHosts)) {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "host_not_allowed")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "host_not_allowed")
 		refuse(w, http.StatusForbidden, fmt.Sprintf("forward HTTP proxy to %s denied", hostPort), proxyStatusDenied)
 		return
 	}
 
 	transport := rt.forwardTransport
-	if scope != nil {
-		// Resolve and dial in the handler. Transport receives exactly one owned
-		// connection and cannot start another lookup or dial on its own.
-		conn, err := scope.dial(r.Context(), host, port)
-		if err != nil {
-			rt.recordScopedProxyDecision(r.Context(), hostPort, http.StatusBadGateway, false, "dial_refused")
-			refuse(w, http.StatusBadGateway, "checked egress dial failed", proxyStatusDestinationUnreachable)
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		transport = scope.transport.Clone()
-		transport.DisableKeepAlives = true
-		transport.Proxy = nil
-		var taken atomic.Bool
-		transport.DialContext = func(context.Context, string, string) (net.Conn, error) {
-			if !taken.CompareAndSwap(false, true) {
-				return nil, fmt.Errorf("scoped request has one checked connection")
-			}
-			return conn, nil
-		}
-		defer transport.CloseIdleConnections()
-	}
 	if transport == nil {
 		transport = &http.Transport{
 			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -489,10 +402,6 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 			return http.ErrUseLastResponse
 		},
 	}
-	if scope != nil {
-		// The session deadline controls when a long response must end.
-		client.Timeout = 0
-	}
 	canonicalHost := canonicalForwardProxyHost(host, port, defaultPort)
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
@@ -502,7 +411,7 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 
 	resp, err := client.Do(outReq)
 	if err != nil {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadGateway, "error", "upstream_dial_error")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadGateway, "error", "upstream_dial_error")
 		refuse(w, http.StatusBadGateway, "forward proxy upstream error", proxyStatusDestinationUnreachable)
 		return
 	}
@@ -516,13 +425,8 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	rt.recordScopedProxyDecision(r.Context(), hostPort, resp.StatusCode, true, "")
-	if scope != nil {
-		_, _ = io.Copy(proxyStreamWriter{w: w}, resp.Body)
-	} else {
-		_, _ = io.Copy(w, resp.Body)
-	}
-	rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, resp.StatusCode, "allow", "")
+	_, _ = io.Copy(w, resp.Body)
+	rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, resp.StatusCode, "allow", "")
 }
 
 func (rt *GatewayRuntime) checkMeshGovernedForwardHTTP(w http.ResponseWriter, r *http.Request, host, hostPort string, start time.Time, sessionID, clientName string) bool {
@@ -536,7 +440,7 @@ func (rt *GatewayRuntime) checkMeshGovernedForwardHTTP(w http.ResponseWriter, r 
 	}
 	if ms.node.services != nil {
 		if _, ok := ms.node.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, host); ok {
-			rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusForbidden, "deny", "mesh_governed_host")
+			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusForbidden, "deny", "mesh_governed_host")
 			refuse(w, http.StatusForbidden, "destination is governed by Agent Mesh egress; use HTTPS CONNECT", proxyStatusDenied)
 			return true
 		}
@@ -544,12 +448,12 @@ func (rt *GatewayRuntime) checkMeshGovernedForwardHTTP(w http.ResponseWriter, r 
 	hasRemote, dErr := ms.node.hasRemoteServiceStrict(r.Context(), api.ServiceType_SERVICE_TYPE_EGRESS, host)
 	if dErr != nil {
 		logger.Warnw("Gateway BOTH Forward-HTTP Egress Discovery Failed (Fail-Closed)", "host", host, "error", dErr.Error())
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_discovery_error")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_discovery_error")
 		refuse(w, http.StatusServiceUnavailable, "mesh egress discovery failed; refusing plain HTTP forward proxy", proxyStatusDestinationUnreachable)
 		return true
 	}
 	if hasRemote {
-		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusForbidden, "deny", "mesh_governed_host")
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusForbidden, "deny", "mesh_governed_host")
 		refuse(w, http.StatusForbidden, "destination is governed by Agent Mesh egress; use HTTPS CONNECT", proxyStatusDenied)
 		return true
 	}
@@ -623,8 +527,7 @@ func stripHopByHopHeaders(h http.Header) {
 	}
 }
 
-func (rt *GatewayRuntime) recordEgressAudit(ctx context.Context, start time.Time, sessionID, client, zone, hostPort string, status int, decision, errCode string) {
-	rt.recordScopedProxyDecision(ctx, hostPort, status, decision == "allow", errCode)
+func (rt *GatewayRuntime) recordEgressAudit(start time.Time, sessionID, client, zone, hostPort string, status int, decision, errCode string) {
 	logger.Infow("Gateway Egress Audit",
 		"session_id", sessionID,
 		"client", client,
@@ -649,20 +552,6 @@ func (rt *GatewayRuntime) recordEgressAudit(ctx context.Context, start time.Time
 			ErrorCode:      errCode,
 		})
 	}
-}
-
-type proxyStreamWriter struct {
-	w http.ResponseWriter
-}
-
-func (p proxyStreamWriter) Write(b []byte) (int, error) {
-	n, err := p.w.Write(b)
-	if err == nil {
-		if fl, ok := p.w.(http.Flusher); ok {
-			fl.Flush()
-		}
-	}
-	return n, err
 }
 
 // isLocalHostAllowed matches host and port against gateway.egress_proxy
