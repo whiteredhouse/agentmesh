@@ -61,9 +61,12 @@ type EgressProxy struct {
 	UpstreamProxy *url.URL
 
 	// OnDecision, when non-nil, receives allow and deny decisions in order
-	// on one goroutine of its own, so a slow callback never holds up a
-	// request. Delivery is best effort: while it is more than 1024 decisions
-	// behind, new decisions skip it and are counted in
+	// on one goroutine of its own, behind a queue of 1024. It receives every
+	// refusal: while the queue is full, a refused request waits for room
+	// (counted in agentmesh_scoped_egress_refusals_waited_total), and one
+	// whose session is revoked meanwhile is delivered after the queue.
+	// Allowed decisions are best effort: while the queue is full they skip
+	// OnDecision and are counted in
 	// agentmesh_scoped_egress_decisions_dropped_total. Every decision is
 	// logged and counted whether or not it reaches OnDecision. A panic in
 	// OnDecision is recovered, logged and counted in

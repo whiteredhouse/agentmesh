@@ -58,7 +58,11 @@ var (
 	})
 	scopedEgressDecisionsDropped = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "agentmesh_scoped_egress_decisions_dropped_total",
-		Help: "Scoped egress decisions not passed to OnDecision because its queue was full. They are still logged and counted.",
+		Help: "Allowed scoped egress decisions not passed to OnDecision because its queue was full. They are still logged and counted. Refusals are never skipped.",
+	})
+	scopedEgressRefusalsWaited = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "agentmesh_scoped_egress_refusals_waited_total",
+		Help: "Scoped egress refusals whose request waited for room in the OnDecision queue.",
 	})
 )
 
@@ -99,9 +103,12 @@ type ScopedEgressOptions struct {
 	// Userinfo in the URL is sent as Proxy-Authorization.
 	Upstream *url.URL
 	// OnDecision, when non-nil, receives decisions in order on one
-	// goroutine of its own, so a slow callback never holds up a request.
-	// Delivery is best effort: while it is more than 1024 decisions behind,
-	// new decisions skip it and are counted in
+	// goroutine of its own, behind a queue of 1024. It receives every
+	// refusal: while the queue is full, a refused request waits for room
+	// (counted in agentmesh_scoped_egress_refusals_waited_total), and one
+	// whose session is revoked meanwhile is delivered after the queue.
+	// Allowed decisions are best effort: while the queue is full they skip
+	// OnDecision and are counted in
 	// agentmesh_scoped_egress_decisions_dropped_total. Every decision is
 	// logged and counted whether or not it reaches OnDecision. A panic in
 	// OnDecision is recovered, logged and counted in
@@ -186,7 +193,13 @@ type ScopedEgressProxy struct {
 	decisions chan ScopedEgressDecision
 	delivered chan struct{}
 	endQueue  sync.Once
-	dropping  atomic.Bool
+	behind    atomic.Bool
+	// late holds refusals whose session ended while they waited for room
+	// in decisions, and lateReady wakes deliverDecisions for them. It holds
+	// at most one refusal per request that was waiting.
+	lateMu    sync.Mutex
+	late      []ScopedEgressDecision
+	lateReady chan struct{}
 
 	// maxClientConns is scopedEgressMaxClientConns and maxRefusals is
 	// scopedEgressMaxRefusals; tests lower them.
@@ -227,13 +240,34 @@ func newScopedEgressProxy(opts ScopedEgressOptions, queue int) (*ScopedEgressPro
 		return p, nil
 	}
 	p.decisions = make(chan ScopedEgressDecision, queue)
+	p.lateReady = make(chan struct{}, 1)
 	go p.deliverDecisions()
 	return p, nil
 }
 
 func (p *ScopedEgressProxy) deliverDecisions() {
 	defer close(p.delivered)
-	for d := range p.decisions {
+	for {
+		select {
+		case d, ok := <-p.decisions:
+			if !ok {
+				// Every handler has returned, so late is final.
+				p.deliverLate()
+				return
+			}
+			p.deliver(d)
+		case <-p.lateReady:
+			p.deliverLate()
+		}
+	}
+}
+
+func (p *ScopedEgressProxy) deliverLate() {
+	p.lateMu.Lock()
+	late := p.late
+	p.late = nil
+	p.lateMu.Unlock()
+	for _, d := range late {
 		p.deliver(d)
 	}
 }
@@ -417,7 +451,12 @@ func (p *ScopedEgressProxy) revoke(match func(*scopedEgressSession) bool) {
 	wg.Wait()
 }
 
-func (p *ScopedEgressProxy) emit(d ScopedEgressDecision) {
+// emit logs and counts d and queues it for OnDecision. When the queue is
+// full, an allowed decision skips OnDecision and is counted, and a refusal
+// waits for room, so OnDecision gets every refusal. Once ended is closed (the
+// session is being revoked, perhaps by OnDecision itself) a waiting refusal
+// stops waiting and is delivered after the queue.
+func (p *ScopedEgressProxy) emit(d ScopedEgressDecision, ended <-chan struct{}) {
 	outcome := "deny"
 	if d.Allowed {
 		outcome = "allow"
@@ -435,13 +474,29 @@ func (p *ScopedEgressProxy) emit(d ScopedEgressDecision) {
 	}
 	select {
 	case p.decisions <- d:
-		if p.dropping.Swap(false) {
-			logger.Infow("Scoped Egress Decisions Delivered Again", "queue", cap(p.decisions))
+		if p.behind.Swap(false) {
+			logger.Infow("Scoped Egress OnDecision Caught Up", "queue", cap(p.decisions))
 		}
+		return
 	default:
+	}
+	if !p.behind.Swap(true) {
+		logger.Warnw("Scoped Egress OnDecision Is Behind: allowed decisions skip it and refusals wait", "queue", cap(p.decisions))
+	}
+	if d.Allowed {
 		scopedEgressDecisionsDropped.Inc()
-		if !p.dropping.Swap(true) {
-			logger.Warnw("Scoped Egress Decisions Dropped: OnDecision is behind", "queue", cap(p.decisions))
+		return
+	}
+	scopedEgressRefusalsWaited.Inc()
+	select {
+	case p.decisions <- d:
+	case <-ended:
+		p.lateMu.Lock()
+		p.late = append(p.late, d)
+		p.lateMu.Unlock()
+		select {
+		case p.lateReady <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -855,7 +910,7 @@ func (r *scopedEgressRequest) allow(status int) {
 	r.reported = true
 	d := r.decision(true, status, "")
 	d.ResponseStatus = r.sent
-	r.session.proxy.emit(d)
+	r.session.proxy.emit(d, r.session.life.Done())
 }
 
 // deny keeps the first refusal until the handler returns.
@@ -879,7 +934,7 @@ func (r *scopedEgressRequest) finish() {
 		d = *r.refusal
 	}
 	d.ResponseStatus = r.sent
-	r.session.proxy.emit(d)
+	r.session.proxy.emit(d, r.session.life.Done())
 }
 
 // scopedStatusWriter records the status line a handler sends.
