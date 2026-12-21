@@ -244,11 +244,7 @@ func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Re
 		refuse(w, http.StatusForbidden, "local egress proxy is disabled (enable gateway.egress_proxy)", proxyStatusDenied)
 		return
 	}
-	defaultPort := 443
-	if scope != nil && port == 80 {
-		defaultPort = 80
-	}
-	if !egCfg.AuditOnly && !isLocalHostAllowed(host, port, defaultPort, egCfg.AllowHosts) {
+	if !egCfg.AuditOnly && !isLocalHostAllowed(host, port, 443, egCfg.AllowHosts) {
 		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "host_not_allowed")
 		refuse(w, http.StatusForbidden, fmt.Sprintf("egress host %s is not in gateway.egress_proxy.allow_hosts", hostPort), proxyStatusDenied)
 		return
@@ -449,11 +445,7 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 	}
 
 	egCfg := rt.nodeConfig.Gateway.EgressProxy
-	policyDefaultPort := defaultPort
-	if scope != nil && (port == 80 || port == 443) {
-		policyDefaultPort = port
-	}
-	if !egCfg.Enabled || (!egCfg.AuditOnly && !isLocalHostAllowed(host, port, policyDefaultPort, egCfg.AllowHosts)) {
+	if !egCfg.Enabled || (!egCfg.AuditOnly && !isLocalHostAllowed(host, port, defaultPort, egCfg.AllowHosts)) {
 		rt.recordEgressAudit(r.Context(), start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "host_not_allowed")
 		refuse(w, http.StatusForbidden, fmt.Sprintf("forward HTTP proxy to %s denied", hostPort), proxyStatusDenied)
 		return

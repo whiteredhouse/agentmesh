@@ -188,7 +188,18 @@ func (rt *GatewayRuntime) BindProxySession(id string, ln net.Listener) error {
 	scope.listener = ln
 	scope.server = server
 	scope.mu.Unlock()
-	go func() { _ = server.Serve(&proxySessionListener{Listener: ln, scope: scope}) }()
+	go func() {
+		err := server.Serve(&proxySessionListener{Listener: ln, scope: scope})
+		scope.mu.Lock()
+		closing := scope.closed || scope.life.Err() != nil
+		scope.mu.Unlock()
+		if err != nil && !closing && !errors.Is(err, http.ErrServerClosed) {
+			logger.Warnw("Scoped Egress Listener Failed", "session_id", id, "error", err)
+		}
+		// A session owns its listener for its entire lifetime. If serving
+		// ends independently, it must lose its credentials and connections.
+		rt.RevokeWrapSession(id)
+	}()
 	return nil
 }
 
@@ -263,14 +274,11 @@ func (s *proxySessionScope) dial(ctx context.Context, host string, port int) (ne
 	// checked connection to the CONNECT or HTTP forwarding implementation.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	address, err := s.dialer.checked(ctx, host, port)
-	if err != nil {
-		return nil, err
+	conn, address, err := s.dialer.dial(ctx, host, port, s.own)
+	if audit, ok := ctx.Value(proxySessionContextKey{}).(*proxyRequestAudit); ok && address.IsValid() {
+		audit.address = address.String()
 	}
-	if audit, ok := ctx.Value(proxySessionContextKey{}).(*proxyRequestAudit); ok {
-		audit.address = address
-	}
-	return s.dialer.open(ctx, address, s.own)
+	return conn, err
 }
 
 func (s *proxySessionScope) close() {

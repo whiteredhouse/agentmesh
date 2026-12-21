@@ -1399,7 +1399,7 @@ func (rt *GatewayRuntime) BindWrapSessionPID(sessionID string, pid int) error {
 	rt.sessMu.Lock()
 	evicted := rt.purgeExpiredSessionsLocked(now)
 	ws, ok := rt.sessions[sessionID]
-	if !ok {
+	if !ok || ws.proxyRevoking {
 		rt.sessMu.Unlock()
 		for _, id := range evicted {
 			rt.gateway.EvictSession(id)
