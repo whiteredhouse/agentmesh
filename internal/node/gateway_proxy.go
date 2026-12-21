@@ -507,7 +507,6 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	rt.recordScopedProxyDecision(r.Context(), hostPort, resp.StatusCode, true, "")
 
 	respHdr := resp.Header.Clone()
 	stripHopByHopHeaders(respHdr)
@@ -517,6 +516,7 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	rt.recordScopedProxyDecision(r.Context(), hostPort, resp.StatusCode, true, "")
 	if scope != nil {
 		_, _ = io.Copy(proxyStreamWriter{w: w}, resp.Body)
 	} else {
@@ -665,38 +665,14 @@ func (p proxyStreamWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// isLocalHostAllowed matches host and port against gateway.egress_proxy
+// allow_hosts. Node config validation refuses a malformed entry at load, so
+// an entry that does not parse here matches nothing.
 func isLocalHostAllowed(host string, port, defaultPort int, allowList []string) bool {
 	normHost := api.NormalizeMeshHost(host)
 	for _, entry := range allowList {
-		e := strings.ToLower(strings.TrimSpace(entry))
-		if e == "" {
-			continue
-		}
-		entryHost := e
-		entryPort := defaultPort
-		if h, pStr, err := net.SplitHostPort(e); err == nil {
-			p, pErr := strconv.Atoi(pStr)
-			if pErr != nil || p < 1 || p > 65535 {
-				continue
-			}
-			entryHost = h
-			entryPort = p
-		}
-		if port != entryPort {
-			continue
-		}
-		if strings.HasPrefix(entryHost, "*.") {
-			base := api.NormalizeMeshHost(strings.TrimPrefix(entryHost, "*."))
-			if base == "" {
-				continue
-			}
-			suffix := "." + base
-			if len(normHost) > len(suffix) && strings.HasSuffix(normHost, suffix) {
-				return true
-			}
-			continue
-		}
-		if api.NormalizeMeshHost(entryHost) == normHost {
+		a, err := parseEgressAllowHost(entry)
+		if err == nil && a.matches(normHost, port, defaultPort) {
 			return true
 		}
 	}

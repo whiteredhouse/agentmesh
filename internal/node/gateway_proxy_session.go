@@ -21,7 +21,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
@@ -74,9 +73,11 @@ type ProxyDecision struct {
 	// the upstream status for an allowed forwarded request, and the refusal
 	// status otherwise.
 	Status int
-	// ResponseStatus is the status line the client received. It differs from
-	// Status when a CONNECT tunnel was refused after "200 Connection
-	// Established" was sent, as the TLS ClientHello check on port 443 is.
+	// ResponseStatus is the status line actually sent to the client, or 0
+	// when the request ended before one was sent (for example when the
+	// client went away first). It differs from Status when a CONNECT tunnel
+	// was refused after "200 Connection Established", as the TLS ClientHello
+	// check on port 443 is.
 	ResponseStatus int
 	Reason         string
 }
@@ -97,7 +98,7 @@ type proxySessionScope struct {
 	sessionID string
 	owner     string
 	labels    map[string]string
-	allow     []string
+	allow     []egressAllowHost
 	transport *http.Transport
 	dialer    *scopedEgressDialer
 	done      chan struct{}
@@ -109,21 +110,60 @@ type proxySessionScope struct {
 
 type proxySessionContextKey struct{}
 
+// proxyRequestAudit follows one request on a listener-bound session. Only
+// the request's handler goroutine touches it.
 type proxyRequestAudit struct {
-	scope       *proxySessionScope
-	method      string
-	address     string
-	established bool
-	recorded    bool
+	scope   *proxySessionScope
+	method  string
+	address string
+	// sent is the status line sent to the client so far, 0 if none.
+	sent int
+	// pending is a refusal waiting for the handler to finish, so that its
+	// ResponseStatus is what was actually sent.
+	pending  *ProxyDecision
+	recorded bool
 }
 
 // markProxyTunnelEstablished records that the client has been sent
-// "200 Connection Established", so a later refusal reports the response the
-// client actually saw.
+// "200 Connection Established" on a hijacked connection.
 func markProxyTunnelEstablished(ctx context.Context) {
-	if audit, ok := ctx.Value(proxySessionContextKey{}).(*proxyRequestAudit); ok {
-		audit.established = true
+	if audit, ok := ctx.Value(proxySessionContextKey{}).(*proxyRequestAudit); ok && audit.sent == 0 {
+		audit.sent = http.StatusOK
 	}
+}
+
+// proxyStatusWriter records the status line a scoped handler sends.
+// http.ResponseController reaches Hijack through Unwrap.
+type proxyStatusWriter struct {
+	http.ResponseWriter
+	audit *proxyRequestAudit
+}
+
+func (w *proxyStatusWriter) WriteHeader(code int) {
+	if w.audit.sent == 0 && code >= http.StatusOK {
+		w.audit.sent = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *proxyStatusWriter) Write(b []byte) (int, error) {
+	if w.audit.sent == 0 {
+		w.audit.sent = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *proxyStatusWriter) Flush() {
+	if w.audit.sent == 0 {
+		w.audit.sent = http.StatusOK
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *proxyStatusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func sessionProxyScope(ctx context.Context) *proxySessionScope {
@@ -133,25 +173,52 @@ func sessionProxyScope(ctx context.Context) *proxySessionScope {
 	return nil
 }
 
+// recordScopedProxyDecision records the first decision on a scoped request.
+// An allowed request is reported at once, after its status line was sent, so
+// a long tunnel or stream is audited when it starts. A refusal is reported
+// when the handler returns (finishScopedProxyRequest), once the refusal
+// status has been written or the client has gone away.
 func (rt *GatewayRuntime) recordScopedProxyDecision(ctx context.Context, dest string, status int, allowed bool, reason string) {
 	audit, ok := ctx.Value(proxySessionContextKey{}).(*proxyRequestAudit)
-	if !ok || audit.recorded {
+	if !ok || audit.recorded || audit.pending != nil {
+		return
+	}
+	scope := audit.scope
+	d := ProxyDecision{Owner: scope.owner, Labels: maps.Clone(scope.labels), SessionID: scope.sessionID,
+		Method: audit.method, Destination: dest, Address: audit.address, Allowed: allowed,
+		Status: status, Reason: reason}
+	if !allowed {
+		audit.pending = &d
 		return
 	}
 	audit.recorded = true
-	scope := audit.scope
-	responseStatus := status
-	if audit.established {
-		responseStatus = http.StatusOK
+	d.ResponseStatus = audit.sent
+	rt.emitScopedProxyDecision(d)
+}
+
+// finishScopedProxyRequest runs when a scoped request's handler returns. It
+// reports a pending refusal, or a request that ended without a decision,
+// with the status line that was actually sent.
+func (rt *GatewayRuntime) finishScopedProxyRequest(audit *proxyRequestAudit, dest string) {
+	if audit.recorded {
+		return
 	}
-	d := ProxyDecision{Owner: scope.owner, Labels: maps.Clone(scope.labels), SessionID: scope.sessionID,
-		Method: audit.method, Destination: dest, Address: audit.address, Allowed: allowed,
-		Status: status, ResponseStatus: responseStatus, Reason: reason}
+	audit.recorded = true
+	d := ProxyDecision{Owner: audit.scope.owner, Labels: maps.Clone(audit.scope.labels), SessionID: audit.scope.sessionID,
+		Method: audit.method, Destination: dest, Address: audit.address, Status: http.StatusBadGateway, Reason: "request_ended"}
+	if audit.pending != nil {
+		d = *audit.pending
+	}
+	d.ResponseStatus = audit.sent
+	rt.emitScopedProxyDecision(d)
+}
+
+func (rt *GatewayRuntime) emitScopedProxyDecision(d ProxyDecision) {
 	outcome := "deny"
-	if allowed {
+	if d.Allowed {
 		outcome = "allow"
 	}
-	metricReason := reason
+	metricReason := d.Reason
 	if metricReason == "" {
 		metricReason = "allowed"
 	}
@@ -176,10 +243,13 @@ func (rt *GatewayRuntime) PrepareProxySession(req *api.CreateWrapSessionRequest,
 	if !req.GetEnableProxy() {
 		return ProxySession{}, errors.New("proxy session requires a proxy credential")
 	}
+	allow := make([]egressAllowHost, 0, len(policy.AllowHosts))
 	for i, entry := range policy.AllowHosts {
-		if err := validateEgressAllowHostEntry(entry); err != nil {
+		a, err := parseEgressAllowHost(entry)
+		if err != nil {
 			return ProxySession{}, fmt.Errorf("invalid proxy session allow_hosts[%d] (%q): %w", i, entry, err)
 		}
+		allow = append(allow, a)
 	}
 	wrap, err := rt.CreateWrapSession(req)
 	if err != nil {
@@ -195,7 +265,7 @@ func (rt *GatewayRuntime) PrepareProxySession(req *api.CreateWrapSessionRequest,
 	}
 	life, cancel := context.WithDeadline(rt.baseCtx, deadline)
 	scope := &proxySessionScope{
-		life: life, cancel: cancel, allow: slices.Clone(policy.AllowHosts),
+		life: life, cancel: cancel, allow: allow,
 		sessionID: wrap.GetSessionId(), owner: policy.Owner, labels: maps.Clone(policy.Labels),
 		done: make(chan struct{}), conns: make(map[net.Conn]struct{}),
 		transport: rt.forwardTransport.Clone(),
@@ -244,8 +314,8 @@ func (rt *GatewayRuntime) BindProxySession(id string, ln net.Listener) error {
 			defer scope.active.Done()
 			audit := &proxyRequestAudit{scope: scope, method: r.Method}
 			ctx := context.WithValue(r.Context(), proxySessionContextKey{}, audit)
-			defer rt.recordScopedProxyDecision(ctx, r.Host, http.StatusBadGateway, false, "request_ended")
-			proxy.ServeHTTP(w, r.WithContext(ctx))
+			defer rt.finishScopedProxyRequest(audit, r.Host)
+			proxy.ServeHTTP(&proxyStatusWriter{ResponseWriter: w, audit: audit}, r.WithContext(ctx))
 		}),
 	}
 	scope.mu.Lock()
@@ -316,7 +386,7 @@ func (s *proxySessionScope) allows(host string, port int) bool {
 	if port == 80 {
 		defaultPort = 80
 	}
-	return isLocalHostAllowed(host, port, defaultPort, s.allow)
+	return matchEgressAllowHosts(host, port, defaultPort, s.allow)
 }
 
 func (s *proxySessionScope) begin() bool {

@@ -306,3 +306,35 @@ func TestEgressProxyRefusesMalformedSessionAllowHosts(t *testing.T) {
 		t.Fatal("a refused ServeSession left its listener open")
 	}
 }
+
+func TestEgressProxyShutdownDeadline(t *testing.T) {
+	p := &EgressProxy{}
+	if err := p.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := p.ServeSession(ln, EgressSessionPolicy{})
+	if err != nil {
+		t.Fatalf("ServeSession: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// An ended context returns at once, whether or not draining finished.
+	if err := p.Shutdown(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Shutdown(cancelled) = %v, want nil or context.Canceled", err)
+	}
+	// A later Close waits for the drain that Shutdown started.
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close after Shutdown: %v", err)
+	}
+	waitClosed(t, s.Done, "session after Close")
+	if err := p.Shutdown(t.Context()); err != nil {
+		t.Fatalf("Shutdown after Close: %v", err)
+	}
+	if _, err := p.PrepareSession(EgressSessionPolicy{}); !errors.Is(err, ErrEgressProxyClosed) {
+		t.Fatalf("PrepareSession after Shutdown: %v, want ErrEgressProxyClosed", err)
+	}
+}

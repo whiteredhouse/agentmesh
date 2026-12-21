@@ -266,25 +266,75 @@ func validateGatewayConfig(cfg api.GatewayConfig) error {
 }
 
 func validateEgressAllowHostEntry(entry string) error {
+	_, err := parseEgressAllowHost(entry)
+	return err
+}
+
+// egressAllowHost is one parsed gateway.egress_proxy.allow_hosts entry.
+// Validation and matching both go through parseEgressAllowHost, so an entry
+// that validates always matches the way it reads.
+type egressAllowHost struct {
+	// host is normalized; for a wildcard it is the base after "*.".
+	host     string
+	wildcard bool
+	// port is 0 when the entry names none.
+	port int
+}
+
+func parseEgressAllowHost(entry string) (egressAllowHost, error) {
 	e := strings.ToLower(strings.TrimSpace(entry))
 	if e == "" {
-		return fmt.Errorf("entry must not be empty")
+		return egressAllowHost{}, fmt.Errorf("entry must not be empty")
 	}
+	var a egressAllowHost
 	host := e
 	if h, pStr, err := net.SplitHostPort(e); err == nil {
 		p, pErr := strconv.Atoi(pStr)
 		if pErr != nil || p < 1 || p > 65535 {
-			return fmt.Errorf("invalid port %q", pStr)
+			return egressAllowHost{}, fmt.Errorf("invalid port %q", pStr)
 		}
-		host = h
+		host, a.port = h, p
 	}
 	if strings.HasPrefix(host, "*.") {
 		host = strings.TrimPrefix(host, "*.")
 		if host == "" || strings.Contains(host, "*") {
-			return fmt.Errorf("invalid wildcard host %q", entry)
+			return egressAllowHost{}, fmt.Errorf("invalid wildcard host %q", entry)
+		}
+		a.wildcard = true
+	}
+	a.host = api.NormalizeMeshHost(host)
+	if err := api.ValidateEgressName(a.host); err != nil {
+		return egressAllowHost{}, err
+	}
+	return a, nil
+}
+
+// matches reports whether the entry allows host (already normalized with
+// api.NormalizeMeshHost) on port. An entry without a port allows defaultPort.
+// A wildcard matches subdomains of its base, never the base itself.
+func (a egressAllowHost) matches(normHost string, port, defaultPort int) bool {
+	want := a.port
+	if want == 0 {
+		want = defaultPort
+	}
+	if port != want {
+		return false
+	}
+	if a.wildcard {
+		suffix := "." + a.host
+		return len(normHost) > len(suffix) && strings.HasSuffix(normHost, suffix)
+	}
+	return normHost == a.host
+}
+
+func matchEgressAllowHosts(host string, port, defaultPort int, allow []egressAllowHost) bool {
+	normHost := api.NormalizeMeshHost(host)
+	for _, a := range allow {
+		if a.matches(normHost, port, defaultPort) {
+			return true
 		}
 	}
-	return api.ValidateEgressName(api.NormalizeMeshHost(host))
+	return false
 }
 
 // DefaultManagedPolicyPath is the OS-managed admin/root-owned policy path
