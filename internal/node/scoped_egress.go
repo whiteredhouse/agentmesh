@@ -17,6 +17,8 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -196,8 +198,9 @@ func (p *ScopedEgressProxy) PrepareSession(policy ScopedEgressPolicy) (ScopedEgr
 		deadline = time.Now().Add(defaultScopedEgressLifetime)
 	}
 	life, cancel := context.WithDeadline(context.Background(), deadline)
+	credential := randomHex(scopedEgressCredentialBytes)
 	s := &scopedEgressSession{
-		proxy: p, id: "es_" + randomHex(8), credential: randomHex(scopedEgressCredentialBytes),
+		proxy: p, id: "es_" + randomHex(8), credentialHash: sha256.Sum256([]byte(credential)),
 		owner: policy.Owner, labels: maps.Clone(policy.Labels), allow: allow,
 		life: life, cancel: cancel, done: make(chan struct{}), conns: map[net.Conn]struct{}{},
 	}
@@ -213,7 +216,7 @@ func (p *ScopedEgressProxy) PrepareSession(policy ScopedEgressPolicy) (ScopedEgr
 	context.AfterFunc(life, func() { p.RevokeSession(s.id) })
 	logger.Infow("Scoped Egress Session Prepared", "session_id", s.id, "owner", s.owner,
 		"allow_hosts", len(allow), "expire_time", deadline)
-	return ScopedEgressSession{ID: s.id, Credential: s.credential, Deadline: deadline, Done: s.done}, nil
+	return ScopedEgressSession{ID: s.id, Credential: credential, Deadline: deadline, Done: s.done}, nil
 }
 
 // BindSession serves a prepared session on ln, which should be reachable only
@@ -283,11 +286,6 @@ func (p *ScopedEgressProxy) RevokeSession(id string) {
 		return
 	}
 	s.close()
-	p.mu.Lock()
-	if p.sessions[id] == s {
-		delete(p.sessions, id)
-	}
-	p.mu.Unlock()
 }
 
 // RevokeOwner revokes every session whose policy named owner and returns
@@ -346,15 +344,17 @@ func (p *ScopedEgressProxy) emit(d ScopedEgressDecision) {
 }
 
 type scopedEgressSession struct {
-	proxy      *ScopedEgressProxy
-	id         string
-	credential string
-	owner      string
-	labels     map[string]string
-	allow      []egressAllowHost
-	life       context.Context
-	cancel     context.CancelFunc
-	done       chan struct{}
+	proxy *ScopedEgressProxy
+	id    string
+	// credentialHash is the SHA-256 of the credential; the credential
+	// itself is returned to the caller and not kept.
+	credentialHash [32]byte
+	owner          string
+	labels         map[string]string
+	allow          []egressAllowHost
+	life           context.Context
+	cancel         context.CancelFunc
+	done           chan struct{}
 
 	mu       sync.Mutex
 	closed   bool
@@ -403,7 +403,11 @@ func (s *scopedEgressSession) authorized(r *http.Request) bool {
 		return false
 	}
 	_, pass, ok := strings.Cut(string(dec), ":")
-	return ok && pass != "" && constantTimeEqual(pass, s.credential)
+	if !ok || pass == "" {
+		return false
+	}
+	got := sha256.Sum256([]byte(pass))
+	return subtle.ConstantTimeCompare(got[:], s.credentialHash[:]) == 1
 }
 
 // permits checks the destination against the session's list and then the
@@ -641,8 +645,9 @@ func (s *scopedEgressSession) own(c net.Conn) (net.Conn, error) {
 }
 
 // close revokes the session: it closes the listener and every connection,
-// then waits for every request handler to return. A second caller waits for
-// the first to finish.
+// waits for every request handler to return, and removes the session from
+// the registry before closing done. A second caller waits for the first to
+// finish.
 func (s *scopedEgressSession) close() {
 	s.mu.Lock()
 	if s.closed {
@@ -669,7 +674,15 @@ func (s *scopedEgressSession) close() {
 		_ = c.Close()
 	}
 	s.active.Wait()
+	// Unregister and close done together, so anyone who sees done also
+	// finds the session gone.
+	p := s.proxy
+	p.mu.Lock()
+	if p.sessions[s.id] == s {
+		delete(p.sessions, s.id)
+	}
 	close(s.done)
+	p.mu.Unlock()
 	logger.Infow("Scoped Egress Session Revoked", "session_id", s.id, "owner", s.owner)
 }
 

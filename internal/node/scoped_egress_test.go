@@ -17,6 +17,7 @@ package node
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -723,6 +724,23 @@ func TestScopedEgressRevokesOnListenerFailure(t *testing.T) {
 	}
 	if err := p.BindSession(session.ID, replacement); err == nil {
 		t.Error("a revoked session was bound to a new listener")
+	}
+}
+
+func TestScopedEgressKeepsOnlyCredentialHash(t *testing.T) {
+	p := scopedGateway(t, unexpectedScopedDirectDial)
+	session, err := p.PrepareSession(ScopedEgressPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	s := p.sessions[session.ID]
+	p.mu.Unlock()
+	if s.credentialHash != sha256.Sum256([]byte(session.Credential)) {
+		t.Fatal("session does not hold the SHA-256 of its credential")
+	}
+	if dump := fmt.Sprintf("%+v", s); strings.Contains(dump, session.Credential) {
+		t.Fatal("session holds its credential in plaintext")
 	}
 }
 
