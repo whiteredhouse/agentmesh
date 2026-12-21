@@ -330,37 +330,14 @@ func (rt *GatewayRuntime) tryMeshConnect(w http.ResponseWriter, r *http.Request,
 
 func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *http.Request, effMode api.GatewayMode, sessionID, clientName string) {
 	start := time.Now()
-	host := api.NormalizeMeshHost(r.URL.Hostname())
-	if err := api.ValidateEgressName(host); err != nil {
-		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_host")
-		refuse(w, http.StatusBadRequest, fmt.Sprintf("invalid forward proxy host: %v", err), proxyStatusDenied)
+	target, terr := parseForwardProxyTarget(r)
+	if terr != nil {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, terr.destination, http.StatusBadRequest, "deny", terr.reason)
+		refuse(w, http.StatusBadRequest, terr.Error(), proxyStatusDenied)
 		return
 	}
-	if r.URL.User != nil {
-		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_userinfo")
-		refuse(w, http.StatusBadRequest, "forward proxy URL must not include userinfo", proxyStatusDenied)
-		return
-	}
-	defaultPort := 80
-	if r.URL.Scheme == "https" {
-		defaultPort = 443
-	}
-	port := defaultPort
-	if pStr := r.URL.Port(); pStr != "" {
-		p, err := strconv.Atoi(pStr)
-		if err != nil || p < 1 || p > 65535 {
-			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_port")
-			refuse(w, http.StatusBadRequest, fmt.Sprintf("invalid forward proxy port %q", pStr), proxyStatusDenied)
-			return
-		}
-		port = p
-	}
-	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
-	if err := validateForwardProxyHostHeader(r.Host, host, port, defaultPort); err != nil {
-		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadRequest, "deny", "host_mismatch")
-		refuse(w, http.StatusBadRequest, err.Error(), proxyStatusDenied)
-		return
-	}
+	host, port, defaultPort := target.host, target.port, target.defaultPort
+	hostPort := target.hostPort()
 
 	if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE || effMode == api.GatewayMode_GATEWAY_MODE_MESH {
 		zone := api.TrustZonePrivate
@@ -460,6 +437,55 @@ func (rt *GatewayRuntime) checkMeshGovernedForwardHTTP(w http.ResponseWriter, r 
 	return false
 }
 
+// forwardProxyTarget is the validated destination of an absolute-URI forward
+// proxy request.
+type forwardProxyTarget struct {
+	// host is normalized and passed api.ValidateEgressName.
+	host        string
+	port        int
+	defaultPort int
+}
+
+func (t forwardProxyTarget) hostPort() string {
+	return net.JoinHostPort(t.host, strconv.Itoa(t.port))
+}
+
+// forwardProxyTargetError refuses a forward proxy target with 400. reason is
+// the audit reason and destination what the audit records.
+type forwardProxyTargetError struct {
+	reason, destination, message string
+}
+
+func (e *forwardProxyTargetError) Error() string { return e.message }
+
+// parseForwardProxyTarget validates the host, userinfo, port and Host header
+// of an absolute-URI forward proxy request.
+func parseForwardProxyTarget(r *http.Request) (forwardProxyTarget, *forwardProxyTargetError) {
+	host := api.NormalizeMeshHost(r.URL.Hostname())
+	if err := api.ValidateEgressName(host); err != nil {
+		return forwardProxyTarget{}, &forwardProxyTargetError{"invalid_host", host, fmt.Sprintf("invalid forward proxy host: %v", err)}
+	}
+	if r.URL.User != nil {
+		return forwardProxyTarget{}, &forwardProxyTargetError{"invalid_userinfo", host, "forward proxy URL must not include userinfo"}
+	}
+	t := forwardProxyTarget{host: host, defaultPort: 80}
+	if r.URL.Scheme == "https" {
+		t.defaultPort = 443
+	}
+	t.port = t.defaultPort
+	if pStr := r.URL.Port(); pStr != "" {
+		p, err := strconv.Atoi(pStr)
+		if err != nil || p < 1 || p > 65535 {
+			return forwardProxyTarget{}, &forwardProxyTargetError{"invalid_port", host, fmt.Sprintf("invalid forward proxy port %q", pStr)}
+		}
+		t.port = p
+	}
+	if err := validateForwardProxyHostHeader(r.Host, host, t.port, t.defaultPort); err != nil {
+		return forwardProxyTarget{}, &forwardProxyTargetError{"host_mismatch", t.hostPort(), err.Error()}
+	}
+	return t, nil
+}
+
 func canonicalForwardProxyHost(host string, port, defaultPort int) string {
 	if port != defaultPort {
 		return net.JoinHostPort(host, strconv.Itoa(port))
@@ -554,38 +580,14 @@ func (rt *GatewayRuntime) recordEgressAudit(start time.Time, sessionID, client, 
 	}
 }
 
+// isLocalHostAllowed matches host and port against gateway.egress_proxy
+// allow_hosts. Node config validation refuses a malformed entry at load, so
+// an entry that does not parse here matches nothing.
 func isLocalHostAllowed(host string, port, defaultPort int, allowList []string) bool {
 	normHost := api.NormalizeMeshHost(host)
 	for _, entry := range allowList {
-		e := strings.ToLower(strings.TrimSpace(entry))
-		if e == "" {
-			continue
-		}
-		entryHost := e
-		entryPort := defaultPort
-		if h, pStr, err := net.SplitHostPort(e); err == nil {
-			p, pErr := strconv.Atoi(pStr)
-			if pErr != nil || p < 1 || p > 65535 {
-				continue
-			}
-			entryHost = h
-			entryPort = p
-		}
-		if port != entryPort {
-			continue
-		}
-		if strings.HasPrefix(entryHost, "*.") {
-			base := api.NormalizeMeshHost(strings.TrimPrefix(entryHost, "*."))
-			if base == "" {
-				continue
-			}
-			suffix := "." + base
-			if len(normHost) > len(suffix) && strings.HasSuffix(normHost, suffix) {
-				return true
-			}
-			continue
-		}
-		if api.NormalizeMeshHost(entryHost) == normHost {
+		a, err := parseEgressAllowHost(entry)
+		if err == nil && a.matches(normHost, port, defaultPort) {
 			return true
 		}
 	}
