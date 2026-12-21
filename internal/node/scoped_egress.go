@@ -26,6 +26,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -89,6 +90,10 @@ type ScopedEgressOptions struct {
 	// entry without a port allows 443 to CONNECT and 80 to a plain HTTP
 	// request. A destination must match both this list and the session's.
 	AllowHosts []string
+	// Upstream, when set, is a trusted http:// proxy that every checked
+	// connection goes through, with CONNECT to the checked address and port.
+	// Userinfo in the URL is sent as Proxy-Authorization.
+	Upstream *url.URL
 	// OnDecision, when non-nil, receives decisions in order on one
 	// goroutine of its own, so a slow callback never holds up a request.
 	// Delivery is best effort: while it is more than 1024 decisions behind,
@@ -196,9 +201,13 @@ func newScopedEgressProxy(opts ScopedEgressOptions, queue int) (*ScopedEgressPro
 	if err != nil {
 		return nil, err
 	}
+	dialer, err := newScopedEgressDialer(opts.Upstream)
+	if err != nil {
+		return nil, err
+	}
 	p := &ScopedEgressProxy{
 		ceiling:    ceiling,
-		dialer:     newScopedEgressDialer(),
+		dialer:     dialer,
 		onDecision: opts.OnDecision,
 		decisions:  make(chan ScopedEgressDecision, queue),
 		delivered:  make(chan struct{}),
