@@ -1187,3 +1187,85 @@ func TestGatewayRejectsMeshBiscuitBypassForLocalRoutesAndProxy(t *testing.T) {
 		}
 	}
 }
+
+func TestEgressAllowHostParseAndMatch(t *testing.T) {
+	tests := []struct {
+		entry      string
+		host       string
+		port       int
+		defaultPrt int
+		want       bool
+	}{
+		{"api.github.com", "api.github.com", 443, 443, true},
+		{"  API.GitHub.com  ", "api.github.com", 443, 443, true},
+		{"api.github.com", "API.GITHUB.COM", 443, 443, true},
+		{"api.github.com", "api.github.com", 80, 443, false},
+		{"api.github.com", "api.github.com", 80, 80, true},
+		{"api.github.com:8443", "api.github.com", 8443, 443, true},
+		{"api.github.com:8443", "api.github.com", 443, 443, false},
+		{"*.example.com", "a.example.com", 443, 443, true},
+		{"*.example.com", "a.b.example.com", 443, 443, true},
+		{"*.example.com", "example.com", 443, 443, false},
+		{"*.example.com", "aexample.com", 443, 443, false},
+		{"*.Example.com:8443", "a.example.com", 8443, 443, true},
+		{"*.example.com:8443", "a.example.com", 443, 443, false},
+	}
+	for _, tt := range tests {
+		a, err := parseEgressAllowHost(tt.entry)
+		if err != nil {
+			t.Fatalf("parseEgressAllowHost(%q): %v", tt.entry, err)
+		}
+		if got := matchEgressAllowHosts(tt.host, tt.port, tt.defaultPrt, []egressAllowHost{a}); got != tt.want {
+			t.Errorf("entry %q, host %s:%d (default port %d): matched %t, want %t", tt.entry, tt.host, tt.port, tt.defaultPrt, got, tt.want)
+		}
+		// The config path, which parses on each request, agrees.
+		if got := isLocalHostAllowed(tt.host, tt.port, tt.defaultPrt, []string{tt.entry}); got != tt.want {
+			t.Errorf("isLocalHostAllowed(%s:%d, %q) = %t, want %t", tt.host, tt.port, tt.entry, got, tt.want)
+		}
+	}
+	for _, entry := range []string{"", "  ", "bad host", "a.test:0", "a.test:65536", "a.test:http", "*.", "*.*.test", "a.*.test", "http://a.test"} {
+		if _, err := parseEgressAllowHost(entry); err == nil {
+			t.Errorf("parseEgressAllowHost(%q) succeeded, want an error", entry)
+		}
+		if validateEgressAllowHostEntry(entry) == nil {
+			t.Errorf("validateEgressAllowHostEntry(%q) succeeded, want an error", entry)
+		}
+		if isLocalHostAllowed("a.test", 443, 443, []string{entry}) {
+			t.Errorf("malformed entry %q matched a.test", entry)
+		}
+	}
+}
+
+func TestParseForwardProxyTarget(t *testing.T) {
+	tests := []struct {
+		url, host             string
+		wantReason, wantDest  string
+		wantPort, wantDefault int
+	}{
+		{url: "http://API.Example.com/x", wantPort: 80, wantDefault: 80, wantDest: "api.example.com:80"},
+		{url: "https://api.example.com/", wantPort: 443, wantDefault: 443, wantDest: "api.example.com:443"},
+		{url: "http://api.example.com:8080/", host: "api.example.com:8080", wantPort: 8080, wantDefault: 80, wantDest: "api.example.com:8080"},
+		{url: "http://10.0.0.1/", wantReason: "invalid_host", wantDest: "10.0.0.1"},
+		{url: "http://user:pw@api.example.com/", wantReason: "invalid_userinfo", wantDest: "api.example.com"},
+		{url: "http://api.example.com:0/", wantReason: "invalid_port", wantDest: "api.example.com"},
+		{url: "http://api.example.com/", host: "other.example.com", wantReason: "host_mismatch", wantDest: "api.example.com:80"},
+	}
+	for _, tt := range tests {
+		r := httptest.NewRequest(http.MethodGet, tt.url, nil)
+		r.Host = tt.host
+		target, err := parseForwardProxyTarget(r)
+		if tt.wantReason != "" {
+			if err == nil || err.reason != tt.wantReason || err.destination != tt.wantDest {
+				t.Errorf("%s (Host %q): error %+v, want reason %q for %q", tt.url, tt.host, err, tt.wantReason, tt.wantDest)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s (Host %q): %v", tt.url, tt.host, err)
+			continue
+		}
+		if target.port != tt.wantPort || target.defaultPort != tt.wantDefault || target.hostPort() != tt.wantDest {
+			t.Errorf("%s: target %+v, want %s with default port %d", tt.url, target, tt.wantDest, tt.wantDefault)
+		}
+	}
+}
