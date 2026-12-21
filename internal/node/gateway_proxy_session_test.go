@@ -17,6 +17,7 @@ package node
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -361,6 +363,9 @@ func TestScopedEgressAddressPolicyAndAudit(t *testing.T) {
 		t.Fatalf("dialled %q, want checked address", got)
 	}
 	allowed := <-decisions
+	if allowed.Status != http.StatusOK || allowed.ResponseStatus != http.StatusOK {
+		t.Fatalf("allowed decision statuses = %d/%d, want 200/200", allowed.Status, allowed.ResponseStatus)
+	}
 	if !allowed.Allowed || allowed.Owner != "owner-A" || allowed.Labels["workload"] != "w-A" || allowed.SessionID != s.ID || allowed.Method != http.MethodGet || allowed.Destination != "alpha.test:80" || allowed.Address != net.JoinHostPort(scopedTestPublicIP.String(), "80") {
 		t.Fatalf("allowed decision lacks attribution: %+v", allowed)
 	}
@@ -718,5 +723,58 @@ func TestScopedGatewayRevokesOnListenerFailure(t *testing.T) {
 	scopedWait(t, session.Done)
 	if _, ok := rt.lookupProxyToken(session.Credential); ok {
 		t.Error("listener termination left the session credential usable")
+	}
+}
+
+func TestProxySessionRejectsMalformedAllowHosts(t *testing.T) {
+	rt := scopedGateway(t, unexpectedScopedDirectDial)
+	for _, entry := range []string{"", "bad host", "alpha.test:0", "alpha.test:http", "*.", "a.*.test", "http://alpha.test"} {
+		_, err := rt.PrepareProxySession(&api.CreateWrapSessionRequest{EnableProxy: true}, ProxySessionPolicy{AllowHosts: []string{"alpha.test", entry}})
+		if err == nil || !strings.Contains(err.Error(), "allow_hosts[1]") {
+			t.Errorf("PrepareProxySession accepted allow_hosts entry %q (err %v), want an error naming allow_hosts[1]", entry, err)
+		}
+	}
+	rt.sessMu.RLock()
+	n := len(rt.sessions)
+	rt.sessMu.RUnlock()
+	if n != 0 {
+		t.Fatalf("refused preparations left %d wrap sessions, want 0", n)
+	}
+}
+
+// A TLS ClientHello whose SNI is not the CONNECT host is refused after the
+// client was told "200 Connection Established": the decision is a 403, and
+// the response the client saw is reported separately as 200.
+func TestScopedEgressSNIRefusalReportsResponseStatus(t *testing.T) {
+	rt := scopedGateway(t, unexpectedScopedDirectDial)
+	rt.scopedDialer.dialDirect = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		client, server := net.Pipe()
+		t.Cleanup(func() { _ = server.Close() })
+		go func() { _, _ = io.Copy(io.Discard, server) }()
+		return client, nil
+	}
+	decisions := make(chan ProxyDecision, 4)
+	rt.proxyDecisionLog = func(d ProxyDecision) { decisions <- d }
+	s, addr := scopedSession(t, rt, ProxySessionPolicy{AllowHosts: []string{"example.com"}})
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	auth := base64.StdEncoding.EncodeToString([]byte("sandbox:" + s.Credential))
+	if _, err := fmt.Fprintf(c, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n", auth); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v, %v; want 200", resp, err)
+	}
+	// The handshake fails when the proxy closes the tunnel.
+	_ = tls.Client(c, &tls.Config{ServerName: "other.example"}).Handshake()
+	d := <-decisions
+	if d.Allowed || d.Reason != "sni_mismatch" || d.Status != http.StatusForbidden || d.ResponseStatus != http.StatusOK {
+		t.Fatalf("decision = %+v, want sni_mismatch with Status 403 and ResponseStatus 200", d)
 	}
 }
