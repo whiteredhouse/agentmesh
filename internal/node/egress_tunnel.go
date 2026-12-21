@@ -104,77 +104,85 @@ func (s *EgressService) allowsLocalTarget() bool {
 	return false
 }
 
+// forbiddenEgressV4 lists IPv4 special-purpose prefixes (IANA IPv4
+// Special-Purpose Address Registry) that are never a public egress
+// destination. Loopback, RFC 1918, link-local and multicast are rejected by the
+// netip predicates in isForbiddenEgressAddr.
+var forbiddenEgressV4 = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // "This network" (RFC 791)
+	netip.MustParsePrefix("100.64.0.0/10"),   // Shared Address Space, carrier-grade NAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments (RFC 6890)
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1 (RFC 5737)
+	netip.MustParsePrefix("192.31.196.0/24"), // AS112-v4 (RFC 7535)
+	netip.MustParsePrefix("192.52.193.0/24"), // AMT (RFC 7450)
+	netip.MustParsePrefix("192.88.99.0/24"),  // Deprecated 6to4 relay anycast (RFC 7526)
+	netip.MustParsePrefix("192.175.48.0/24"), // Direct Delegation AS112 Service (RFC 7534)
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2 (RFC 5737)
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3 (RFC 5737)
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved, class E (RFC 1112)
+}
+
+// ipv6GlobalUnicast is the IANA global unicast allocation. Every IPv6 address
+// outside it, including NAT64 (64:ff9b::/96, 64:ff9b:1::/48), the discard
+// prefix (100::/64) and IPv4-compatible addresses (::/96), is refused.
+var ipv6GlobalUnicast = netip.MustParsePrefix("2000::/3")
+
+// forbiddenEgressV6 lists special-purpose prefixes inside 2000::/3 (IANA IPv6
+// Special-Purpose Address Registry) that are never a public egress
+// destination.
+var forbiddenEgressV6 = []netip.Prefix{
+	netip.MustParsePrefix("2001::/23"),         // IETF Protocol Assignments, including Teredo (RFC 2928, RFC 4380)
+	netip.MustParsePrefix("2001:db8::/32"),     // Documentation (RFC 3849)
+	netip.MustParsePrefix("2002::/16"),         // 6to4, which can embed any IPv4 address (RFC 3056, RFC 7526)
+	netip.MustParsePrefix("2620:4f:8000::/48"), // Direct Delegation AS112 Service (RFC 7534)
+	netip.MustParsePrefix("3fff::/20"),         // Documentation (RFC 9637)
+}
+
 func isForbiddenEgressAddr(addr netip.Addr, allowLocal bool) bool {
 	ip := addr.Unmap()
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return true
 	}
-	if !allowLocal {
-		if ip.IsLoopback() || ip.IsPrivate() || !ip.IsGlobalUnicast() {
+	if allowLocal {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || !ip.IsGlobalUnicast() {
+		return true
+	}
+	denied := forbiddenEgressV4
+	if ip.Is6() {
+		if !ipv6GlobalUnicast.Contains(ip) {
 			return true
 		}
-		if ip.Is4() {
-			b := ip.As4()
-			// RFC 1122 "This" network (0.0.0.0/8)
-			if b[0] == 0 {
-				return true
-			}
-			// RFC 6598 Carrier-Grade NAT (100.64.0.0/10)
-			if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
-				return true
-			}
-			// RFC 6890 IETF Protocol Assignments (192.0.0.0/24) & TEST-NET-1 (192.0.2.0/24)
-			if b[0] == 192 && b[1] == 0 && (b[2] == 0 || b[2] == 2) {
-				return true
-			}
-			// RFC 2544 Benchmarking (198.18.0.0/15)
-			if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
-				return true
-			}
-			// RFC 5737 TEST-NET-2 (198.51.100.0/24) & TEST-NET-3 (203.0.113.0/24)
-			if (b[0] == 198 && b[1] == 51 && b[2] == 100) || (b[0] == 203 && b[1] == 0 && b[2] == 113) {
-				return true
-			}
-			// RFC 1112 Reserved for Future Use / Class E (240.0.0.0/4)
-			if b[0] >= 240 {
-				return true
-			}
-		} else if ip.Is6() {
-			b := ip.As16()
-			// RFC 6052 Well-Known Prefix NAT64 (64:ff9b::/96)
-			if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
-				b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
-				b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
-				return true
-			}
-			// RFC 3849 Documentation (2001:db8::/32)
-			if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 {
-				return true
-			}
-			// RFC 3056 6to4 (2002::/16) — check embedded IPv4
-			if b[0] == 0x20 && b[1] == 0x02 {
-				v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
-				if isForbiddenEgressAddr(v4, false) {
-					return true
-				}
-			}
+		denied = forbiddenEgressV6
+	}
+	for _, prefix := range denied {
+		if prefix.Contains(ip) {
+			return true
 		}
 	}
 	return false
 }
 
-func dialSafeEgressTCP(ctx context.Context, addr string, allowLocal bool) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
+// egressResolver is the lookup dialSafeEgressTCP uses; tests substitute one
+// that returns fixed answers.
+type egressResolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+// resolveEgressAddrs resolves host once and returns only the addresses that
+// pass isForbiddenEgressAddr, unmapped, in resolver order. A literal IP is
+// checked without a lookup. The caller dials exactly these addresses, so the
+// check and the dial cannot see different DNS answers.
+func resolveEgressAddrs(ctx context.Context, resolver egressResolver, host string, allowLocal bool) ([]netip.Addr, error) {
 	var ips []netip.Addr
-	if parsed, pErr := netip.ParseAddr(host); pErr == nil {
+	if parsed, err := netip.ParseAddr(host); err == nil {
 		ips = []netip.Addr{parsed}
 	} else {
-		resolved, rErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if rErr != nil {
-			return nil, rErr
+		resolved, err := resolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
 		}
 		ips = resolved
 	}
@@ -184,16 +192,28 @@ func dialSafeEgressTCP(ctx context.Context, addr string, allowLocal bool) (net.C
 	var allowed []netip.Addr
 	for _, ip := range ips {
 		if !isForbiddenEgressAddr(ip, allowLocal) {
-			allowed = append(allowed, ip)
+			allowed = append(allowed, ip.Unmap())
 		}
 	}
 	if len(allowed) == 0 {
 		return nil, fmt.Errorf("egress dial to %s refused: resolved IP is in a forbidden range", host)
 	}
+	return allowed, nil
+}
+
+func dialSafeEgressTCP(ctx context.Context, addr string, allowLocal bool) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	allowed, err := resolveEgressAddrs(ctx, net.DefaultResolver, host, allowLocal)
+	if err != nil {
+		return nil, err
+	}
 	var d net.Dialer
 	var lastErr error
 	for _, ip := range allowed {
-		conn, dErr := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
+		conn, dErr := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
 		if dErr == nil {
 			return conn, nil
 		}

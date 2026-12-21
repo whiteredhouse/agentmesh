@@ -256,6 +256,20 @@ func TestIsForbiddenEgressAddrRanges(t *testing.T) {
 		"64:ff9b::a9fe:a9fe",
 		"2001:db8::1",
 		"2002:7f00:0001::1",
+		"192.31.196.1",
+		"192.52.193.1",
+		"192.88.99.1",
+		"192.175.48.1",
+		"::ffff:10.0.0.1",
+		"::8.8.8.8",
+		"100::1",
+		"64:ff9b:1::808:808",
+		"2001::1",
+		"2001:0:4136:e378:8000:63bf:3fff:fdd2",
+		"2002:808:808::1",
+		"2620:4f:8000::1",
+		"3fff::1",
+		"fc00::1",
 	}
 	for _, s := range forbidden {
 		ip := netip.MustParseAddr(s)
@@ -267,12 +281,96 @@ func TestIsForbiddenEgressAddrRanges(t *testing.T) {
 		"8.8.8.8",
 		"1.1.1.1",
 		"2606:4700:4700::1111",
+		"::ffff:8.8.8.8",
+		"2001:4860:4860::8888",
+		"2620:fe::fe",
 	}
 	for _, s := range allowed {
 		ip := netip.MustParseAddr(s)
 		if isForbiddenEgressAddr(ip, false) {
 			t.Errorf("expected %s to be allowed when allowLocal=false", s)
 		}
+	}
+	localOnly := []string{"127.0.0.1", "10.0.0.1", "fc00::1", "100.64.0.1", "2001:db8::1"}
+	for _, s := range localOnly {
+		ip := netip.MustParseAddr(s)
+		if isForbiddenEgressAddr(ip, true) {
+			t.Errorf("expected %s to be allowed when allowLocal=true", s)
+		}
+	}
+	for _, s := range []string{"0.0.0.0", "::", "169.254.169.254", "fe80::1", "224.0.0.1", "ff02::1"} {
+		ip := netip.MustParseAddr(s)
+		if !isForbiddenEgressAddr(ip, true) {
+			t.Errorf("expected %s to be forbidden even when allowLocal=true", s)
+		}
+	}
+}
+
+type fixedEgressResolver struct {
+	answers map[string][]netip.Addr
+	lookups atomic.Int32
+}
+
+func (r *fixedEgressResolver) LookupNetIP(_ context.Context, network, host string) ([]netip.Addr, error) {
+	r.lookups.Add(1)
+	if network != "ip" {
+		return nil, fmt.Errorf("lookup network %q, want ip", network)
+	}
+	addrs, ok := r.answers[host]
+	if !ok {
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+	return addrs, nil
+}
+
+func TestResolveEgressAddrs(t *testing.T) {
+	resolver := &fixedEgressResolver{answers: map[string][]netip.Addr{
+		"mixed.example":   {netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("::ffff:8.8.8.8"), netip.MustParseAddr("2606:4700:4700::1111")},
+		"private.example": {netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("169.254.169.254")},
+		"empty.example":   {},
+	}}
+	tests := []struct {
+		name       string
+		host       string
+		allowLocal bool
+		want       []string
+		wantErr    string
+	}{
+		{name: "keeps only public answers, unmapped", host: "mixed.example", want: []string{"8.8.8.8", "2606:4700:4700::1111"}},
+		{name: "local allowed", host: "mixed.example", allowLocal: true, want: []string{"10.0.0.1", "8.8.8.8", "2606:4700:4700::1111"}},
+		{name: "every answer forbidden", host: "private.example", wantErr: "forbidden range"},
+		{name: "no answers", host: "empty.example", wantErr: "no IP addresses"},
+		{name: "lookup error", host: "missing.example", wantErr: "no such host"},
+		{name: "literal public", host: "1.1.1.1", want: []string{"1.1.1.1"}},
+		{name: "literal forbidden", host: "127.0.0.1", wantErr: "forbidden range"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveEgressAddrs(context.Background(), resolver, tt.host, tt.allowLocal)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("resolveEgressAddrs(%q) error = %v, want one containing %q", tt.host, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveEgressAddrs(%q): %v", tt.host, err)
+			}
+			var gotStr []string
+			for _, a := range got {
+				gotStr = append(gotStr, a.String())
+			}
+			if strings.Join(gotStr, ",") != strings.Join(tt.want, ",") {
+				t.Fatalf("resolveEgressAddrs(%q) = %v, want %v", tt.host, gotStr, tt.want)
+			}
+		})
+	}
+	before := resolver.lookups.Load()
+	if _, err := resolveEgressAddrs(context.Background(), resolver, "8.8.4.4", false); err != nil {
+		t.Fatalf("resolveEgressAddrs(literal): %v", err)
+	}
+	if after := resolver.lookups.Load(); after != before {
+		t.Fatalf("a literal IP made %d lookups, want 0", after-before)
 	}
 }
 
