@@ -206,6 +206,11 @@ func TestEgressProxyLifecycleErrors(t *testing.T) {
 		_ = bad.Close()
 		t.Fatal("Start accepted an invalid AllowHosts entry")
 	}
+	upstream := &EgressProxy{UpstreamProxy: &url.URL{Scheme: "https", Host: "proxy.example:3128"}}
+	if err := upstream.Start(t.Context()); err == nil {
+		_ = upstream.Close()
+		t.Fatal("Start accepted a non-http upstream proxy")
+	}
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := (&EgressProxy{}).Start(ended); !errors.Is(err, context.Canceled) {

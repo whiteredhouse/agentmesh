@@ -15,11 +15,15 @@
 package node
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"syscall"
 	"time"
@@ -29,13 +33,28 @@ import (
 // settings belong to the trusted embedding program; sessions cannot change
 // them.
 type scopedEgressDialer struct {
-	resolver   egressResolver
+	resolver egressResolver
+	// upstream, when set, is a trusted HTTP proxy that every checked
+	// connection goes through, with CONNECT to the checked address.
+	upstream   *url.URL
 	dialDirect func(context.Context, string, string) (net.Conn, error)
+	dialProxy  func(context.Context, string, string) (net.Conn, error)
 }
 
-func newScopedEgressDialer() *scopedEgressDialer {
+func newScopedEgressDialer(upstream *url.URL) (*scopedEgressDialer, error) {
+	if upstream != nil {
+		if upstream.Scheme != "http" || upstream.Hostname() == "" || (upstream.Path != "" && upstream.Path != "/") || upstream.RawQuery != "" || upstream.Fragment != "" {
+			return nil, errors.New("scoped egress upstream must be an http:// proxy URL with no path")
+		}
+		u := *upstream
+		upstream = &u
+	}
 	direct := &net.Dialer{Control: refuseForbiddenEgressDial}
-	return &scopedEgressDialer{resolver: net.DefaultResolver, dialDirect: direct.DialContext}
+	proxy := &net.Dialer{}
+	return &scopedEgressDialer{
+		resolver: net.DefaultResolver, upstream: upstream,
+		dialDirect: direct.DialContext, dialProxy: proxy.DialContext,
+	}, nil
 }
 
 // refuseForbiddenEgressDial checks the address the socket is about to connect
@@ -79,7 +98,8 @@ func (d *scopedEgressDialer) checked(ctx context.Context, host string, port int)
 }
 
 // dial tries only addresses from one validated DNS answer, within the
-// caller's dial deadline. It returns the last address it tried.
+// caller's dial deadline. It returns the last address it tried. An explicit
+// refusal from the upstream proxy ends the attempt.
 func (d *scopedEgressDialer) dial(ctx context.Context, host string, port int, own func(net.Conn) (net.Conn, error)) (net.Conn, netip.AddrPort, error) {
 	checked, err := d.checked(ctx, host, port)
 	if err != nil {
@@ -107,17 +127,40 @@ func (d *scopedEgressDialer) dial(ctx context.Context, host string, port int, ow
 			return c, address, nil
 		}
 		lastErr = err
+		var refusal *upstreamConnectError
+		if errors.As(err, &refusal) && !refusal.retryable() {
+			break
+		}
 	}
 	return nil, attempted, lastErr
 }
 
-// open connects to a checked address and hands the connection to the
-// session, so that cancellation or revocation can close it.
+// open connects to a checked address. The session takes ownership before
+// any upstream handshake begins, so cancellation or revocation can close it.
 func (d *scopedEgressDialer) open(ctx context.Context, checked netip.AddrPort, own func(net.Conn) (net.Conn, error)) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c, err := d.dialDirect(ctx, "tcp", checked.String())
+	if d.upstream == nil {
+		c, err := d.dialDirect(ctx, "tcp", checked.String())
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		return own(c)
+	}
+	addr := d.upstream.Host
+	if d.upstream.Port() == "" {
+		addr = net.JoinHostPort(d.upstream.Hostname(), "80")
+	}
+	conn, err := d.dialProxy(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c, err := own(conn)
 	if err != nil {
 		return nil, err
 	}
@@ -125,5 +168,69 @@ func (d *scopedEgressDialer) open(ctx context.Context, checked netip.AddrPort, o
 		_ = c.Close()
 		return nil, err
 	}
-	return own(c)
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	reader, err := d.connectUpstream(c, checked.String())
+	if !stop() {
+		_ = c.Close()
+		return nil, context.Cause(ctx)
+	}
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return &bufferedProxyConn{Conn: c, reader: reader}, nil
+}
+
+// upstreamConnectError is a non-200 answer to CONNECT from the upstream
+// proxy. An explicit refusal, such as an authentication or policy denial, is
+// final; only the proxy's own reachability failures allow another checked
+// address.
+type upstreamConnectError struct {
+	code   int
+	status string
+}
+
+func (e *upstreamConnectError) Error() string {
+	return fmt.Sprintf("upstream proxy refused CONNECT: %s", e.status)
+}
+
+func (e *upstreamConnectError) retryable() bool {
+	return e.code == http.StatusBadGateway || e.code == http.StatusServiceUnavailable || e.code == http.StatusGatewayTimeout
+}
+
+func (d *scopedEgressDialer) connectUpstream(c net.Conn, checked string) (*bufio.Reader, error) {
+	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: checked}, Host: checked, Header: make(http.Header)}
+	if user := d.upstream.User; user != nil {
+		password, _ := user.Password()
+		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(user.Username()+":"+password)))
+	}
+	if err := req.Write(c); err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(c)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &upstreamConnectError{code: resp.StatusCode, status: resp.Status}
+	}
+	// Bytes read past the response headers already belong to the tunnel.
+	return reader, nil
+}
+
+type bufferedProxyConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedProxyConn) Read(p []byte) (int, error) {
+	return c.reader.Read(p)
+}
+
+func (c *bufferedProxyConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Close()
 }
