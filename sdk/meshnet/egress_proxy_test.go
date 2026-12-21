@@ -232,3 +232,77 @@ func TestEgressProxyLifecycleErrors(t *testing.T) {
 		t.Fatal("ServeSession after Close left its listener open")
 	}
 }
+
+// Every Close, RevokeSession and RevokeOwner that returns while another
+// goroutine is closing the proxy must find the session already drained.
+func TestEgressProxyConcurrentShutdownWaitsForDrain(t *testing.T) {
+	for i := range 200 {
+		p := &EgressProxy{}
+		if err := p.Start(t.Context()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := p.ServeSession(ln, EgressSessionPolicy{Owner: "o"})
+		if err != nil {
+			t.Fatalf("ServeSession: %v", err)
+		}
+		// An open client connection the session owns and must close.
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := []func(){
+			func() { _ = p.Close() },
+			func() { _ = p.Close() },
+			func() { p.RevokeSession(s.ID) },
+			func() { p.RevokeOwner("o") },
+		}
+		start := make(chan struct{})
+		undrained := make(chan int, len(calls))
+		done := make(chan struct{}, len(calls))
+		for n, call := range calls {
+			go func() {
+				<-start
+				call()
+				select {
+				case <-s.Done:
+				default:
+					undrained <- n
+				}
+				done <- struct{}{}
+			}()
+		}
+		close(start)
+		for range calls {
+			<-done
+		}
+		_ = c.Close()
+		select {
+		case n := <-undrained:
+			t.Fatalf("iteration %d: call %d returned before the session drained", i, n)
+		default:
+		}
+	}
+}
+
+func TestEgressProxyRefusesMalformedSessionAllowHosts(t *testing.T) {
+	p := startEgressProxy(t, &EgressProxy{AllowHosts: []string{"allowed.example"}})
+	if _, err := p.PrepareSession(EgressSessionPolicy{AllowHosts: []string{"bad host"}}); err == nil {
+		t.Fatal("PrepareSession accepted a malformed AllowHosts entry")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if _, err := p.ServeSession(ln, EgressSessionPolicy{AllowHosts: []string{"allowed.example:99999"}}); err == nil {
+		t.Fatal("ServeSession accepted a malformed AllowHosts entry")
+	}
+	if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		_ = c.Close()
+		t.Fatal("a refused ServeSession left its listener open")
+	}
+}

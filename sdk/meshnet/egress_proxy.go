@@ -65,7 +65,10 @@ type EgressProxy struct {
 	mu      sync.Mutex
 	rt      *node.GatewayRuntime
 	started bool
-	closed  bool
+	// closed is non-nil once Close has begun, and is closed when it has
+	// finished; closeErr is set before that.
+	closed   chan struct{}
+	closeErr error
 }
 
 // EgressSessionPolicy is copied when a session is prepared and never changes.
@@ -80,7 +83,8 @@ type EgressSessionPolicy struct {
 
 	// AllowHosts lists the destinations this session may reach, in
 	// gateway.egress_proxy.allow_hosts syntax. An entry without a port allows
-	// ports 80 and 443. Empty refuses every destination.
+	// ports 80 and 443. Empty refuses every destination. PrepareSession and
+	// ServeSession refuse a malformed entry.
 	AllowHosts []string
 
 	// Deadline, when set, revokes the session at that time. Sessions never
@@ -121,9 +125,15 @@ type EgressDecision struct {
 	// when no dial was attempted.
 	Address string
 	Allowed bool
-	// Status is the HTTP status returned to the workload, or the upstream
-	// status for an allowed forwarded request.
+	// Status is the decision as an HTTP status: 200 for an allowed tunnel,
+	// the upstream status for an allowed forwarded request, and the refusal
+	// status otherwise.
 	Status int
+	// ResponseStatus is the status line the workload received. It differs
+	// from Status when a CONNECT tunnel was refused after "200 Connection
+	// Established" was sent, as the TLS ClientHello check on port 443 is: the
+	// workload saw 200 and then a closed connection.
+	ResponseStatus int
 	// Reason is empty for an allowed request and names the refusal otherwise,
 	// for example session_host_not_allowed, dial_refused or
 	// cloud_metadata_denied.
@@ -135,7 +145,7 @@ type EgressDecision struct {
 func (p *EgressProxy) Start(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
+	if p.closed != nil {
 		return ErrEgressProxyClosed
 	}
 	if p.started {
@@ -155,7 +165,8 @@ func (p *EgressProxy) Start(ctx context.Context) error {
 		onDecision = func(d node.ProxyDecision) {
 			report(EgressDecision{
 				Owner: d.Owner, Labels: d.Labels, SessionID: d.SessionID, Method: d.Method,
-				Destination: d.Destination, Address: d.Address, Allowed: d.Allowed, Status: d.Status, Reason: d.Reason,
+				Destination: d.Destination, Address: d.Address, Allowed: d.Allowed, Status: d.Status,
+				ResponseStatus: d.ResponseStatus, Reason: d.Reason,
 			})
 		}
 	}
@@ -178,15 +189,22 @@ func (p *EgressProxy) Start(ctx context.Context) error {
 }
 
 func (p *EgressProxy) runtime() (*node.GatewayRuntime, error) {
+	rt, _, err := p.state()
+	return rt, err
+}
+
+// state returns the runtime of a started proxy, or the channel that Close
+// closes once every session has drained when Close has begun.
+func (p *EgressProxy) state() (*node.GatewayRuntime, <-chan struct{}, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch {
-	case p.closed:
-		return nil, ErrEgressProxyClosed
+	case p.closed != nil:
+		return nil, p.closed, ErrEgressProxyClosed
 	case !p.started:
-		return nil, ErrEgressProxyNotStarted
+		return nil, nil, ErrEgressProxyNotStarted
 	}
-	return p.rt, nil
+	return p.rt, nil, nil
 }
 
 // PrepareSession creates a session before its listener exists, so the
@@ -234,36 +252,51 @@ func (p *EgressProxy) ServeSession(ln net.Listener, policy EgressSessionPolicy) 
 }
 
 // RevokeSession revokes one session and returns once everything it owned has
-// ended. Revoking an unknown or already revoked session does nothing.
+// ended. Revoking an unknown or already revoked session does nothing. While
+// Close is running, it returns once Close has drained every session.
 func (p *EgressProxy) RevokeSession(id string) {
-	if rt, err := p.runtime(); err == nil {
+	rt, closing, _ := p.state()
+	switch {
+	case closing != nil:
+		<-closing
+	case rt != nil:
 		rt.RevokeWrapSession(id)
 	}
 }
 
 // RevokeOwner revokes every session whose policy named owner, and returns
-// once each has drained. An empty owner revokes nothing.
+// once each has drained. An empty owner revokes nothing. While Close is
+// running, it returns once Close has drained every session.
 func (p *EgressProxy) RevokeOwner(owner string) {
-	if rt, err := p.runtime(); err == nil {
+	rt, closing, _ := p.state()
+	switch {
+	case closing != nil:
+		<-closing
+	case rt != nil:
 		rt.RevokeProxySessions(owner)
 	}
 }
 
-// Close revokes every session and stops the proxy.
+// Close revokes every session and stops the proxy. It returns once every
+// session has drained, also when another Close is already running, and every
+// call returns the first call's result.
 func (p *EgressProxy) Close() error {
 	p.mu.Lock()
-	if p.closed {
+	if p.closed != nil {
+		closed := p.closed
 		p.mu.Unlock()
-		return nil
+		<-closed
+		return p.closeErr
 	}
-	p.closed = true
+	p.closed = make(chan struct{})
 	rt := p.rt
 	p.rt = nil
 	p.mu.Unlock()
-	if rt == nil {
-		return nil
+	if rt != nil {
+		p.closeErr = rt.Close(context.Background())
 	}
-	return rt.Close(context.Background())
+	close(p.closed)
+	return p.closeErr
 }
 
 func egressWrapRequest() *api.CreateWrapSessionRequest {

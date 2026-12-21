@@ -17,6 +17,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"net/http"
@@ -52,7 +53,8 @@ type ProxySessionPolicy struct {
 	// AllowHosts lists the destinations this session may reach, in
 	// gateway.egress_proxy.allow_hosts syntax. An entry without a port allows
 	// ports 80 and 443. The gateway's own allowlist still applies, so a
-	// destination must match both. Empty refuses every destination.
+	// destination must match both. Empty refuses every destination, and
+	// PrepareProxySession refuses a malformed entry.
 	AllowHosts []string
 	// Deadline, when set and earlier than the wrap session's expiry, ends the
 	// session early.
@@ -68,8 +70,15 @@ type ProxyDecision struct {
 	SessionID                    string
 	Method, Destination, Address string
 	Allowed                      bool
-	Status                       int
-	Reason                       string
+	// Status is the decision as an HTTP status: 200 for an allowed tunnel,
+	// the upstream status for an allowed forwarded request, and the refusal
+	// status otherwise.
+	Status int
+	// ResponseStatus is the status line the client received. It differs from
+	// Status when a CONNECT tunnel was refused after "200 Connection
+	// Established" was sent, as the TLS ClientHello check on port 443 is.
+	ResponseStatus int
+	Reason         string
 }
 
 // ProxySession identifies the native wrap session attached to a private listener.
@@ -101,10 +110,20 @@ type proxySessionScope struct {
 type proxySessionContextKey struct{}
 
 type proxyRequestAudit struct {
-	scope    *proxySessionScope
-	method   string
-	address  string
-	recorded bool
+	scope       *proxySessionScope
+	method      string
+	address     string
+	established bool
+	recorded    bool
+}
+
+// markProxyTunnelEstablished records that the client has been sent
+// "200 Connection Established", so a later refusal reports the response the
+// client actually saw.
+func markProxyTunnelEstablished(ctx context.Context) {
+	if audit, ok := ctx.Value(proxySessionContextKey{}).(*proxyRequestAudit); ok {
+		audit.established = true
+	}
 }
 
 func sessionProxyScope(ctx context.Context) *proxySessionScope {
@@ -121,8 +140,13 @@ func (rt *GatewayRuntime) recordScopedProxyDecision(ctx context.Context, dest st
 	}
 	audit.recorded = true
 	scope := audit.scope
+	responseStatus := status
+	if audit.established {
+		responseStatus = http.StatusOK
+	}
 	d := ProxyDecision{Owner: scope.owner, Labels: maps.Clone(scope.labels), SessionID: scope.sessionID,
-		Method: audit.method, Destination: dest, Address: audit.address, Allowed: allowed, Status: status, Reason: reason}
+		Method: audit.method, Destination: dest, Address: audit.address, Allowed: allowed,
+		Status: status, ResponseStatus: responseStatus, Reason: reason}
 	outcome := "deny"
 	if allowed {
 		outcome = "allow"
@@ -134,7 +158,7 @@ func (rt *GatewayRuntime) recordScopedProxyDecision(ctx context.Context, dest st
 	scopedProxyDecisionsTotal.WithLabelValues(outcome, metricReason).Inc()
 	logger.Infow("Scoped Egress Decision", "owner", d.Owner, "labels", d.Labels,
 		"session_id", d.SessionID, "method", d.Method, "destination", d.Destination, "address", d.Address,
-		"allowed", d.Allowed, "status", d.Status, "reason", d.Reason)
+		"allowed", d.Allowed, "status", d.Status, "response_status", d.ResponseStatus, "reason", d.Reason)
 	if rt.proxyDecisionLog != nil {
 		rt.proxyDecisionLog(d)
 	}
@@ -151,6 +175,11 @@ func (rt *GatewayRuntime) PrepareProxySession(req *api.CreateWrapSessionRequest,
 	}
 	if !req.GetEnableProxy() {
 		return ProxySession{}, errors.New("proxy session requires a proxy credential")
+	}
+	for i, entry := range policy.AllowHosts {
+		if err := validateEgressAllowHostEntry(entry); err != nil {
+			return ProxySession{}, fmt.Errorf("invalid proxy session allow_hosts[%d] (%q): %w", i, entry, err)
+		}
 	}
 	wrap, err := rt.CreateWrapSession(req)
 	if err != nil {

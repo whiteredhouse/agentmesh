@@ -274,6 +274,7 @@ func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Re
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
+	markProxyTunnelEstablished(r.Context())
 
 	var reader io.Reader = clientConn
 	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
