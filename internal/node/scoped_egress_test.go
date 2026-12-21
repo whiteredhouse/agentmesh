@@ -36,6 +36,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 )
 
@@ -759,47 +760,147 @@ func TestScopedEgressKeepsOnlyCredentialHash(t *testing.T) {
 	}
 }
 
-// A slow OnDecision runs on its own goroutine: requests do not wait for it,
-// decisions past the queue skip it and are counted, and what was queued is
-// delivered, in order, before Delivered closes.
-func TestScopedEgressSlowDecisionCallback(t *testing.T) {
-	started, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	defer once.Do(func() { close(release) })
-	var mu sync.Mutex
-	var got []string
-	p, err := newScopedEgressProxy(ScopedEgressOptions{AllowHosts: scopedTestCeiling, OnDecision: func(d ScopedEgressDecision) {
-		mu.Lock()
-		first := len(got) == 0
-		got = append(got, d.Reason)
-		mu.Unlock()
-		if first {
-			close(started)
-			<-release
+// scopedBlockedCallback is an OnDecision that records reasons and blocks on
+// its first decision until release is closed.
+type scopedBlockedCallback struct {
+	started, release chan struct{}
+	mu               sync.Mutex
+	got              []string
+	// first runs, if set, on the first decision once release is closed.
+	first func()
+}
+
+func newScopedBlockedCallback() *scopedBlockedCallback {
+	return &scopedBlockedCallback{started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (c *scopedBlockedCallback) onDecision(d ScopedEgressDecision) {
+	c.mu.Lock()
+	first := len(c.got) == 0
+	c.got = append(c.got, d.Reason)
+	c.mu.Unlock()
+	if first {
+		close(c.started)
+		<-c.release
+		if c.first != nil {
+			c.first()
 		}
-	}}, 1)
+	}
+}
+
+func (c *scopedBlockedCallback) reasons() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.got)
+}
+
+// waitCounter waits until counter has grown by want since before.
+func waitCounter(t *testing.T, counter prometheus.Counter, before, want float64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for counterValue(t, counter)-before < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("counter grew by %v, want %v", counterValue(t, counter)-before, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A slow OnDecision runs on its own goroutine. While its queue is full an
+// allowed request does not wait for it and its decision skips it, counted;
+// a refused request waits for room, so OnDecision gets every refusal.
+func TestScopedEgressSlowDecisionCallback(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	t.Cleanup(site.Close)
+	cb := newScopedBlockedCallback()
+	var once sync.Once
+	release := func() { once.Do(func() { close(cb.release) }) }
+	defer release()
+	p, err := newScopedEgressProxy(ScopedEgressOptions{AllowHosts: scopedTestCeiling, OnDecision: cb.onDecision}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(p.Close)
+	p.dialer.dialDirect = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", site.Listener.Addr().String())
+	}
+	p.dialer.resolver = scopedResolverFunc(func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{scopedTestPublicIP}, nil
+	})
 	droppedBefore := counterValue(t, scopedEgressDecisionsDropped)
-	s, addr := scopedSession(t, p, ScopedEgressPolicy{})
-	c := scopedClient(addr, s.Credential)
-	// The first refusal blocks the callback; the next two fill the queue
-	// and overflow it. None of the requests waits for the callback.
-	scopedStatus(t, c, "http://alpha.test/", http.StatusForbidden)
-	scopedWait(t, started)
-	scopedStatus(t, c, "http://metadata.google.internal/", http.StatusForbidden)
-	scopedStatus(t, c, "http://beta.test/", http.StatusForbidden)
+	waitedBefore := counterValue(t, scopedEgressRefusalsWaited)
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{AllowHosts: []string{"alpha.test"}})
+	// The first refusal blocks the callback and the first allowed request
+	// fills the queue. The next allowed request finds it full: it does not
+	// wait, and its decision skips the callback.
+	scopedStatus(t, scopedClient(addr, s.Credential), "http://beta.test/", http.StatusForbidden)
+	scopedWait(t, cb.started)
+	scopedStatus(t, scopedClient(addr, s.Credential), "http://alpha.test/", http.StatusOK)
+	scopedStatus(t, scopedClient(addr, s.Credential), "http://alpha.test/", http.StatusOK)
 	if dropped := counterValue(t, scopedEgressDecisionsDropped) - droppedBefore; dropped != 1 {
 		t.Fatalf("agentmesh_scoped_egress_decisions_dropped_total grew by %v, want 1", dropped)
 	}
-	once.Do(func() { close(release) })
+	// A refusal waits for room instead.
+	refused := make(chan int, 1)
+	go func() {
+		resp, err := scopedClient(addr, s.Credential).Get("http://metadata.google.internal/")
+		if err != nil {
+			refused <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		refused <- resp.StatusCode
+	}()
+	waitCounter(t, scopedEgressRefusalsWaited, waitedBefore, 1)
+	release()
+	if code := <-refused; code != http.StatusForbidden {
+		t.Fatalf("waiting refusal got %d, want 403", code)
+	}
 	p.Close()
 	scopedWait(t, p.Delivered())
-	mu.Lock()
-	defer mu.Unlock()
-	if want := []string{"session_host_not_allowed", "cloud_metadata_denied"}; !slices.Equal(got, want) {
+	if want := []string{"session_host_not_allowed", "", "cloud_metadata_denied"}; !slices.Equal(cb.reasons(), want) {
+		t.Fatalf("OnDecision received %q, want %q", cb.reasons(), want)
+	}
+	if dropped := counterValue(t, scopedEgressDecisionsDropped) - droppedBefore; dropped != 1 {
+		t.Fatalf("agentmesh_scoped_egress_decisions_dropped_total grew by %v, want 1", dropped)
+	}
+}
+
+// OnDecision may revoke the session whose refusal is waiting for room in its
+// queue: the revocation ends without deadlock, and the refusal is still
+// delivered.
+func TestScopedEgressRefusalWaitingDuringRevoke(t *testing.T) {
+	cb := newScopedBlockedCallback()
+	var once sync.Once
+	release := func() { once.Do(func() { close(cb.release) }) }
+	defer release()
+	p, err := newScopedEgressProxy(ScopedEgressOptions{AllowHosts: scopedTestCeiling, OnDecision: cb.onDecision}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	waitedBefore := counterValue(t, scopedEgressRefusalsWaited)
+	s, addr := scopedSession(t, p, ScopedEgressPolicy{})
+	revoked := make(chan struct{})
+	cb.first = func() {
+		p.RevokeSession(s.ID)
+		close(revoked)
+	}
+	// The first refusal blocks the callback, the second fills the queue,
+	// and the third waits for room.
+	scopedStatus(t, scopedClient(addr, s.Credential), "http://alpha.test/", http.StatusForbidden)
+	scopedWait(t, cb.started)
+	go func() { _, _ = scopedClient(addr, s.Credential).Get("http://beta.test/") }()
+	go func() { _, _ = scopedClient(addr, s.Credential).Get("http://metadata.google.internal/") }()
+	waitCounter(t, scopedEgressRefusalsWaited, waitedBefore, 1)
+	release()
+	scopedWait(t, revoked)
+	scopedWait(t, s.Done)
+	p.Close()
+	scopedWait(t, p.Delivered())
+	got := cb.reasons()
+	slices.Sort(got)
+	if want := []string{"cloud_metadata_denied", "session_host_not_allowed", "session_host_not_allowed"}; !slices.Equal(got, want) {
 		t.Fatalf("OnDecision received %q, want %q", got, want)
 	}
 }
@@ -1085,7 +1186,7 @@ func TestScopedEgressSNIRefusalReportsResponseStatus(t *testing.T) {
 // for a tunnel refused after "200 Connection Established".
 func TestScopedEgressDecisionResponseStatus(t *testing.T) {
 	p, decisions := scopedGatewayReporting(t, 1, unexpectedScopedDirectDial)
-	session := &scopedEgressSession{proxy: p, id: "es_test", owner: "o"}
+	session := &scopedEgressSession{proxy: p, id: "es_test", owner: "o", life: context.Background()}
 	for _, tc := range []struct {
 		name                     string
 		run                      func(req *scopedEgressRequest, w http.ResponseWriter)
