@@ -404,7 +404,15 @@ func TestScopedEgressAddressPolicyAndAudit(t *testing.T) {
 }
 
 func TestScopedEgressAllowlistPorts(t *testing.T) {
-	scope := &proxySessionScope{allow: []string{"alpha.test", "*.beta.test", "other.test:8443"}}
+	var allow []egressAllowHost
+	for _, entry := range []string{"alpha.test", "*.beta.test", "other.test:8443"} {
+		a, err := parseEgressAllowHost(entry)
+		if err != nil {
+			t.Fatalf("parseEgressAllowHost(%q): %v", entry, err)
+		}
+		allow = append(allow, a)
+	}
+	scope := &proxySessionScope{allow: allow}
 	for _, test := range []struct {
 		host string
 		port int
@@ -776,5 +784,55 @@ func TestScopedEgressSNIRefusalReportsResponseStatus(t *testing.T) {
 	d := <-decisions
 	if d.Allowed || d.Reason != "sni_mismatch" || d.Status != http.StatusForbidden || d.ResponseStatus != http.StatusOK {
 		t.Fatalf("decision = %+v, want sni_mismatch with Status 403 and ResponseStatus 200", d)
+	}
+}
+
+// A decision reports the status line that was written to the client: 0 when
+// the request ended before any was, the refusal once it was written, and 200
+// for a tunnel refused after "200 Connection Established".
+func TestScopedProxyDecisionResponseStatus(t *testing.T) {
+	rt := scopedGateway(t, unexpectedScopedDirectDial)
+	decisions := make(chan ProxyDecision, 1)
+	rt.proxyDecisionLog = func(d ProxyDecision) { decisions <- d }
+	scope := &proxySessionScope{sessionID: "ws_test", owner: "o"}
+	for _, tc := range []struct {
+		name                     string
+		run                      func(ctx context.Context, w http.ResponseWriter)
+		wantStatus, wantResponse int
+		wantReason               string
+	}{
+		{name: "ended before any status", run: func(context.Context, http.ResponseWriter) {},
+			wantStatus: http.StatusBadGateway, wantResponse: 0, wantReason: "request_ended"},
+		{name: "refusal written", run: func(ctx context.Context, w http.ResponseWriter) {
+			rt.recordScopedProxyDecision(ctx, "alpha.test:443", http.StatusForbidden, false, "session_host_not_allowed")
+			refuse(w, http.StatusForbidden, "denied", proxyStatusDenied)
+		}, wantStatus: http.StatusForbidden, wantResponse: http.StatusForbidden, wantReason: "session_host_not_allowed"},
+		{name: "refusal never written", run: func(ctx context.Context, w http.ResponseWriter) {
+			rt.recordScopedProxyDecision(ctx, "alpha.test:443", http.StatusBadGateway, false, "dial_refused")
+		}, wantStatus: http.StatusBadGateway, wantResponse: 0, wantReason: "dial_refused"},
+		{name: "refused after the tunnel was established", run: func(ctx context.Context, w http.ResponseWriter) {
+			markProxyTunnelEstablished(ctx)
+			rt.recordScopedProxyDecision(ctx, "alpha.test:443", http.StatusForbidden, false, "sni_mismatch")
+		}, wantStatus: http.StatusForbidden, wantResponse: http.StatusOK, wantReason: "sni_mismatch"},
+		{name: "allowed after the status was written", run: func(ctx context.Context, w http.ResponseWriter) {
+			w.WriteHeader(http.StatusTeapot)
+			rt.recordScopedProxyDecision(ctx, "alpha.test:80", http.StatusTeapot, true, "")
+		}, wantStatus: http.StatusTeapot, wantResponse: http.StatusTeapot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			audit := &proxyRequestAudit{scope: scope, method: http.MethodGet}
+			ctx := context.WithValue(t.Context(), proxySessionContextKey{}, audit)
+			tc.run(ctx, &proxyStatusWriter{ResponseWriter: httptest.NewRecorder(), audit: audit})
+			rt.finishScopedProxyRequest(audit, "alpha.test:443")
+			d := <-decisions
+			if d.Status != tc.wantStatus || d.ResponseStatus != tc.wantResponse || d.Reason != tc.wantReason {
+				t.Fatalf("decision status %d, response %d, reason %q; want %d, %d, %q", d.Status, d.ResponseStatus, d.Reason, tc.wantStatus, tc.wantResponse, tc.wantReason)
+			}
+			select {
+			case extra := <-decisions:
+				t.Fatalf("a second decision was reported: %+v", extra)
+			default:
+			}
+		})
 	}
 }

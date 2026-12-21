@@ -65,8 +65,8 @@ type EgressProxy struct {
 	mu      sync.Mutex
 	rt      *node.GatewayRuntime
 	started bool
-	// closed is non-nil once Close has begun, and is closed when it has
-	// finished; closeErr is set before that.
+	// closed is non-nil once Close or Shutdown has begun, and is closed when
+	// every session has drained; closeErr is set before that.
 	closed   chan struct{}
 	closeErr error
 }
@@ -129,10 +129,12 @@ type EgressDecision struct {
 	// the upstream status for an allowed forwarded request, and the refusal
 	// status otherwise.
 	Status int
-	// ResponseStatus is the status line the workload received. It differs
-	// from Status when a CONNECT tunnel was refused after "200 Connection
-	// Established" was sent, as the TLS ClientHello check on port 443 is: the
-	// workload saw 200 and then a closed connection.
+	// ResponseStatus is the status line actually sent to the workload, or 0
+	// when the request ended before one was sent (for example when the
+	// workload went away first). It differs from Status when a CONNECT tunnel
+	// was refused after "200 Connection Established", as the TLS ClientHello
+	// check on port 443 is: the workload saw 200 and then a closed
+	// connection.
 	ResponseStatus int
 	// Reason is empty for an allowed request and names the refusal otherwise,
 	// for example session_host_not_allowed, dial_refused or
@@ -253,7 +255,7 @@ func (p *EgressProxy) ServeSession(ln net.Listener, policy EgressSessionPolicy) 
 
 // RevokeSession revokes one session and returns once everything it owned has
 // ended. Revoking an unknown or already revoked session does nothing. While
-// Close is running, it returns once Close has drained every session.
+// Close or Shutdown is running, it returns once every session has drained.
 func (p *EgressProxy) RevokeSession(id string) {
 	rt, closing, _ := p.state()
 	switch {
@@ -265,8 +267,8 @@ func (p *EgressProxy) RevokeSession(id string) {
 }
 
 // RevokeOwner revokes every session whose policy named owner, and returns
-// once each has drained. An empty owner revokes nothing. While Close is
-// running, it returns once Close has drained every session.
+// once each has drained. An empty owner revokes nothing. While Close or
+// Shutdown is running, it returns once every session has drained.
 func (p *EgressProxy) RevokeOwner(owner string) {
 	rt, closing, _ := p.state()
 	switch {
@@ -278,25 +280,40 @@ func (p *EgressProxy) RevokeOwner(owner string) {
 }
 
 // Close revokes every session and stops the proxy. It returns once every
-// session has drained, also when another Close is already running, and every
-// call returns the first call's result.
+// session has drained, also when another Close or Shutdown is already
+// running, and every call returns the result of stopping the proxy.
 func (p *EgressProxy) Close() error {
+	return p.Shutdown(context.Background())
+}
+
+// Shutdown is Close with a deadline: it revokes every session and stops the
+// proxy, and returns ctx.Err() if ctx ends before every session has drained.
+// Draining then continues in the background, and a later Close or Shutdown
+// waits for it. Revoking a session closes its listener and connections, so
+// draining normally ends at once; the deadline bounds a handler that does
+// not.
+func (p *EgressProxy) Shutdown(ctx context.Context) error {
 	p.mu.Lock()
-	if p.closed != nil {
-		closed := p.closed
-		p.mu.Unlock()
-		<-closed
-		return p.closeErr
+	if p.closed == nil {
+		closed := make(chan struct{})
+		p.closed = closed
+		rt := p.rt
+		p.rt = nil
+		go func() {
+			if rt != nil {
+				p.closeErr = rt.Close(context.Background())
+			}
+			close(closed)
+		}()
 	}
-	p.closed = make(chan struct{})
-	rt := p.rt
-	p.rt = nil
+	closed := p.closed
 	p.mu.Unlock()
-	if rt != nil {
-		p.closeErr = rt.Close(context.Background())
+	select {
+	case <-closed:
+		return p.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	close(p.closed)
-	return p.closeErr
 }
 
 func egressWrapRequest() *api.CreateWrapSessionRequest {
