@@ -58,8 +58,11 @@ func scopedGateway(t *testing.T, dial func(context.Context, string, string) (net
 }
 
 func scopedGatewayWithCeiling(t *testing.T, ceiling []string, dial func(context.Context, string, string) (net.Conn, error)) *ScopedEgressProxy {
-	t.Helper()
 	return scopedTestProxy(t, ScopedEgressOptions{AllowHosts: ceiling}, dial)
+}
+
+func scopedGatewayWithUpstream(t *testing.T, upstream *url.URL, dial func(context.Context, string, string) (net.Conn, error)) *ScopedEgressProxy {
+	return scopedTestProxy(t, ScopedEgressOptions{AllowHosts: scopedTestCeiling, Upstream: upstream}, dial)
 }
 
 // scopedGatewayReporting is scopedGateway with OnDecision sending every
@@ -524,6 +527,41 @@ func TestScopedEgressRevokeUnderLoad(t *testing.T) {
 		return c, nil
 	})
 	scopedRevokeUnderLoad(t, p, closed)
+}
+
+func TestScopedEgressUpstreamRevokeUnderLoad(t *testing.T) {
+	closed := make(chan chan struct{}, 16)
+	ln, upstream := scopedUpstreamListener(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				_, port, err := net.SplitHostPort(req.Host)
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				done := make(chan struct{})
+				closed <- done
+				if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
+					_ = c.Close()
+					close(done)
+					return
+				}
+				serveScopedLoad(c, br, port, done)
+			}()
+		}
+	}()
+	scopedRevokeUnderLoad(t, scopedGatewayWithUpstream(t, upstream, unexpectedScopedDirectDial), closed)
 }
 
 // scopedRevokeUnderLoad holds tunnels and streamed responses open on three

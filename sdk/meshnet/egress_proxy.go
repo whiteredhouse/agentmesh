@@ -19,6 +19,7 @@ import (
 	"errors"
 	"maps"
 	"net"
+	"net/url"
 	"slices"
 	"sync"
 	"time"
@@ -52,6 +53,12 @@ type EgressProxy struct {
 	// request. A session reaches a destination only when both this list and
 	// the session's own AllowHosts match it. Empty refuses every destination.
 	AllowHosts []string
+
+	// UpstreamProxy, when set, is a trusted http:// proxy that every checked
+	// connection goes through, with CONNECT to the checked address and port.
+	// Userinfo in the URL is sent as Proxy-Authorization. Sessions cannot
+	// change it.
+	UpstreamProxy *url.URL
 
 	// OnDecision, when non-nil, receives allow and deny decisions in order
 	// on one goroutine of its own, behind a queue of 1024. It receives every
@@ -177,6 +184,7 @@ func (p *EgressProxy) Start(ctx context.Context) error {
 	}
 	proxy, err := node.NewScopedEgressProxy(node.ScopedEgressOptions{
 		AllowHosts: slices.Clone(p.AllowHosts),
+		Upstream:   p.UpstreamProxy,
 		OnDecision: onDecision,
 	})
 	if err != nil {
