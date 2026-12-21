@@ -375,9 +375,18 @@ func (rt *GatewayRuntime) RevokeProxySessions(owner string) {
 		}
 	}
 	rt.sessMu.RUnlock()
+	rt.revokeWrapSessions(ids)
+}
+
+// revokeWrapSessions revokes every session at once and returns when all have
+// drained, so one session whose handler is slow to end does not hold up the
+// revocation of the others.
+func (rt *GatewayRuntime) revokeWrapSessions(ids []string) {
+	var wg sync.WaitGroup
 	for _, id := range ids {
-		rt.RevokeWrapSession(id)
+		wg.Go(func() { rt.RevokeWrapSession(id) })
 	}
+	wg.Wait()
 }
 
 func (s *proxySessionScope) allows(host string, port int) bool {
