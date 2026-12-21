@@ -30,13 +30,18 @@ import (
 )
 
 type (
-	AgentMeshNode      = inode.AgentMeshNode
-	Options            = inode.Options
-	Store              = inode.Store
-	NodeConfigComplete = inode.NodeConfigComplete
-	Reachability       = inode.Reachability
-	TokenSource        = inode.TokenSource
-	TokenSourceConfig  = inode.TokenSourceConfig
+	AgentMeshNode         = inode.AgentMeshNode
+	Options               = inode.Options
+	Store                 = inode.Store
+	NodeConfigComplete    = inode.NodeConfigComplete
+	Reachability          = inode.Reachability
+	TokenSource           = inode.TokenSource
+	TokenSourceConfig     = inode.TokenSourceConfig
+	GatewayRuntime        = inode.GatewayRuntime
+	GatewayRuntimeOptions = inode.GatewayRuntimeOptions
+	ProxySessionPolicy    = inode.ProxySessionPolicy
+	ProxySession          = inode.ProxySession
+	ProxyDecision         = inode.ProxyDecision
 
 	// ControlPlaneStatusError is a control plane answer other than success,
 	// with its status code.
@@ -70,6 +75,7 @@ var SetupLogging = logging.Setup
 
 var (
 	NewAgentMeshNode         = inode.NewAgentMeshNode
+	NewGatewayRuntime        = inode.NewGatewayRuntime
 	NewStore                 = inode.NewStore
 	HasIdentity              = inode.HasIdentity
 	LoadNodeConfig           = inode.LoadNodeConfig

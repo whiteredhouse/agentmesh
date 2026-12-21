@@ -5,6 +5,7 @@ go 1.26.6
 require (
 	cloud.google.com/go/auth v0.24.5
 	cloud.google.com/go/auth/oauth2adapt v0.3.1
+	code.dny.dev/ssrf v0.3.0
 	fyne.io/systray v1.12.2
 	github.com/a2aproject/a2a-go/v2 v2.9.0
 	github.com/anthropics/anthropic-sdk-go v1.84.0

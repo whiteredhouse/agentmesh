@@ -168,27 +168,14 @@ func dialSafeEgressTCP(ctx context.Context, addr string, allowLocal bool) (net.C
 	if err != nil {
 		return nil, err
 	}
-	var ips []netip.Addr
-	if parsed, pErr := netip.ParseAddr(host); pErr == nil {
-		ips = []netip.Addr{parsed}
-	} else {
-		resolved, rErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if rErr != nil {
-			return nil, rErr
+	allowed, err := resolveEgressAddrs(ctx, net.DefaultResolver, host, func(ip netip.Addr) error {
+		if isForbiddenEgressAddr(ip, allowLocal) {
+			return errors.New("forbidden address")
 		}
-		ips = resolved
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no IP addresses resolved for %s", host)
-	}
-	var allowed []netip.Addr
-	for _, ip := range ips {
-		if !isForbiddenEgressAddr(ip, allowLocal) {
-			allowed = append(allowed, ip)
-		}
-	}
-	if len(allowed) == 0 {
-		return nil, fmt.Errorf("egress dial to %s refused: resolved IP is in a forbidden range", host)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	var d net.Dialer
 	var lastErr error
