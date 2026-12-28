@@ -36,6 +36,8 @@ import (
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
 // StartSidecarServer serves the node's local API on a TCP address, on a Unix
@@ -126,12 +128,12 @@ func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, 
 	protocols.SetUnencryptedHTTP2(true)
 
 	server := &http.Server{
-		Handler: observeRequests(withConnectTunnel(node, token, mux)),
+		Handler: withLocalSocketGuard(observeRequests(withConnectTunnel(node, token, mux))),
 		// Bound header-read time only: bodies/responses can legitimately stream
 		// (MCP sessions, inference completions), so no ReadTimeout/WriteTimeout.
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		ConnContext:       markLocalSocketConn,
+		ConnContext:       node.localSocketConnContext,
 		Protocols:         &protocols,
 	}
 
@@ -324,6 +326,11 @@ func listenLocalSocket(path string) (net.Listener, error) {
 	return listener, nil
 }
 
+var localSocketRefusalsTotal = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "agentmesh_local_socket_refusals_total",
+	Help: "Connections on the local API's Unix socket that the embedder's LocalSocketGuard refused.",
+})
+
 type localSocketContextKey struct{}
 
 // markLocalSocketConn tags connections accepted on the Unix socket so the auth
@@ -333,6 +340,35 @@ func markLocalSocketConn(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, localSocketContextKey{}, true)
 	}
 	return ctx
+}
+
+type refusedSocketConnKey struct{}
+
+// localSocketConnContext is markLocalSocketConn for a node with a
+// LocalSocketGuard: a connection the guard refuses is not marked as local,
+// and withLocalSocketGuard answers its requests.
+func (n *AgentMeshNode) localSocketConnContext(ctx context.Context, c net.Conn) context.Context {
+	addr := c.LocalAddr()
+	if guard := n.config.LocalSocketGuard; guard != nil && addr != nil && addr.Network() == "unix" {
+		if err := guard(c); err != nil {
+			localSocketRefusalsTotal.Inc()
+			logger.Warnf("[SidecarAuth] Connection on the local API socket refused: %v", err)
+			return context.WithValue(ctx, refusedSocketConnKey{}, err)
+		}
+	}
+	return markLocalSocketConn(ctx, c)
+}
+
+// withLocalSocketGuard answers 403 to every request, public endpoints
+// included, on a connection that the node's LocalSocketGuard refused.
+func withLocalSocketGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err, _ := r.Context().Value(refusedSocketConnKey{}).(error); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // fromLocalSocket reports whether the request arrived over the node's Unix socket.
