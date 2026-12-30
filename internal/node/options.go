@@ -17,6 +17,7 @@ package node
 import (
 	"crypto/ed25519"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/google/agentmesh/api"
@@ -179,6 +180,14 @@ type Options struct {
 	// when a service's status change asks for an early one (agentiscale
 	// fork; see SetServiceStatus). Zero uses the default.
 	CatalogReportMinGap time.Duration
+	// LocalSocketGuard, when set, is asked about each connection accepted on
+	// the local API's Unix socket (StartSidecarServer), which otherwise acts
+	// for the user who owns the socket. An error refuses the connection: each
+	// request on it is answered 403 with the error's text and reaches no
+	// handler. The node's own process may dial the socket too, so a guard
+	// that looks at the peer must let it pass. It runs in the accept loop
+	// and must not block. TCP connections are not asked about.
+	LocalSocketGuard func(net.Conn) error
 	// TokenSource is the optional live platform/OIDC token provider presented
 	// as TokenRefreshRequest.jwt during RefreshEnrollment.
 	TokenSource TokenSource

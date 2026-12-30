@@ -15,7 +15,13 @@
 package node
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -171,5 +177,82 @@ func TestMetricsGatedOnTCPButNotOnTheSocket(t *testing.T) {
 	defer func() { _ = tcpResp.Body.Close() }()
 	if tcpResp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("untokened TCP scrape: got status %d, want %d", tcpResp.StatusCode, http.StatusUnauthorized)
+	}
+}
+
+// TestLocalSocketGuard pins that a connection the guard refuses reaches no
+// handler, not even a public one, whatever the HTTP version, that one it
+// passes is the owner's as without a guard, and that it is not asked about
+// TCP connections.
+func TestLocalSocketGuard(t *testing.T) {
+	var refuse atomic.Bool
+	var asked atomic.Int32
+	node := &AgentMeshNode{
+		BiscuitTimeout: 500 * time.Millisecond,
+		services:       NewServiceRegistry(&fakeDHT{}, 0),
+		config: Options{LocalSocketGuard: func(c net.Conn) error {
+			asked.Add(1)
+			if _, ok := c.(*net.UnixConn); !ok {
+				t.Errorf("the guard got a %T, want a *net.UnixConn", c)
+			}
+			if refuse.Load() {
+				return errors.New("not for you")
+			}
+			return nil
+		}},
+	}
+	socketPath := shortSocketPath(t, "agentmesh.sock")
+	srv, err := StartSidecarServer(node, "127.0.0.1:0", socketPath, "test-token", "", "", "")
+	if err != nil {
+		t.Fatalf("failed to start sidecar server: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	waitForSocket(t, socketPath)
+
+	// Each request is on a connection of its own, which the guard is asked
+	// about.
+	get := func(t *testing.T, h2c bool, path string) (int, string) {
+		t.Helper()
+		var protocols http.Protocols
+		protocols.SetHTTP1(!h2c)
+		protocols.SetUnencryptedHTTP2(h2c)
+		transport := &http.Transport{Protocols: &protocols, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socketPath)
+		}}
+		defer transport.CloseIdleConnections()
+		client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+		resp, err := client.Get("http://localhost" + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		return resp.StatusCode, string(body)
+	}
+	for _, h2c := range []bool{false, true} {
+		for _, path := range []string{"/metrics", "/healthz"} {
+			refuse.Store(false)
+			if code, body := get(t, h2c, path); code != http.StatusOK {
+				t.Errorf("passed, h2c %v: GET %s = %d %q, want 200", h2c, path, code, body)
+			}
+			refuse.Store(true)
+			if code, body := get(t, h2c, path); code != http.StatusForbidden || strings.TrimSpace(body) != "not for you" {
+				t.Errorf("refused, h2c %v: GET %s = %d %q, want 403 with the guard's reason", h2c, path, code, body)
+			}
+		}
+	}
+
+	before := asked.Load()
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + node.BoundHTTPAddr + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK || asked.Load() != before {
+		t.Errorf("TCP /healthz = %d with the guard asked %d more times, want 200 and none", resp.StatusCode, asked.Load()-before)
 	}
 }
