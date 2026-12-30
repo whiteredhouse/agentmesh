@@ -666,7 +666,10 @@ func TestACPService_TeardownWaitGroupRaceAndStalledDrain(t *testing.T) {
 
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(30 * time.Second):
+			// Long, because it only has to tell a hang from a slow start: the
+			// child is this test binary, which a loaded machine takes seconds
+			// to launch.
 			_ = st.Reset()
 			t.Fatal("HandleStreamPassThrough deadlocked on stalled stream write/read")
 		}
