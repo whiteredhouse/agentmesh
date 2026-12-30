@@ -562,6 +562,8 @@ type blockingACPStream struct {
 	blockRead  bool
 	resetOnce  sync.Once
 	resetCh    chan struct{}
+	stallOnce  sync.Once
+	stalledCh  chan struct{} // closed when the first Write blocks
 }
 
 func newBlockingACPStream(blockRead, blockWrite bool) *blockingACPStream {
@@ -569,6 +571,7 @@ func newBlockingACPStream(blockRead, blockWrite bool) *blockingACPStream {
 		blockRead:  blockRead,
 		blockWrite: blockWrite,
 		resetCh:    make(chan struct{}),
+		stalledCh:  make(chan struct{}),
 	}
 }
 
@@ -584,6 +587,7 @@ func (s *blockingACPStream) Write(p []byte) (int, error) {
 	if !s.blockWrite {
 		return len(p), nil
 	}
+	s.stallOnce.Do(func() { close(s.stalledCh) })
 	<-s.resetCh
 	return 0, network.ErrReset
 }
@@ -664,6 +668,16 @@ func TestACPService_TeardownWaitGroupRaceAndStalledDrain(t *testing.T) {
 			svc.HandleStreamPassThrough(st, RequestContext{}, nil)
 		}()
 
+		// The child is this test binary, which takes seconds to start on a
+		// loaded machine. Time the handler from the stalled write, not from
+		// the child's start.
+		select {
+		case <-st.stalledCh:
+		case <-done:
+		case <-time.After(30 * time.Second):
+			_ = st.Reset()
+			t.Fatal("child wrote nothing to the stream within 30s, want its first line")
+		}
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):
